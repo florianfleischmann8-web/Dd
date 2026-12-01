@@ -1,0 +1,1871 @@
+# =====================================================================
+#  GlasWort – eigenes deutsches Sprachmodell, von 0 auf GitHub trainiert
+#  Ablage im Repo: .github/workflows/build.yml
+#  Texte: deutsche Wikipedia + deutsche Webseiten + gemeinfreie Bücher
+#  Gespräche: OpenAssistant, GermanQuAD, Dolly (deutsch)
+#  Ablauf: Texte laden (einmal, dann Cache) -> 4 Trainings-Etappen à
+#  ~5,5 h -> Chat-App (APK). Jeder neue Lauf trainiert weiter.
+#  Kein Server, kein API-Key – die App rechnet alles auf dem Handy.
+# =====================================================================
+name: GlasWort bauen
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      etappen:
+        description: "Anzahl Trainings-Etappen (je ~5,5 h)"
+        type: choice
+        options: ["1", "2", "3", "4"]
+        default: "4"
+      minuten:
+        description: "Trainingsminuten pro Etappe (max. 330)"
+        default: "320"
+      groesse:
+        description: "Modellgröße (gilt nur bei Neustart). 100M = 110 Mio. Parameter, lernt langsam | 25M = lernt in gleicher Zeit 4x mehr Text"
+        type: choice
+        options: ["100M", "50M", "25M"]
+        default: "100M"
+      neu_starten:
+        description: "Bei 0 anfangen statt weitertrainieren"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: glaswort-training
+  cancel-in-progress: false
+
+jobs:
+  daten:
+    name: Deutsche Texte aus dem Internet laden
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Cache prüfen
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: daten
+          key: glaswort-daten-v1
+      - uses: actions/setup-python@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.11"
+      - name: Texte laden, Wortschatz lernen, in Tokens umwandeln
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
+        run: |
+          pip install numpy pyarrow huggingface_hub tokenizers
+          cat > prep.py <<'GLASWORT_EOF'
+          # GlasWort – Trainingstexte vorbereiten.
+          # Quellen (alle oeffentlich, ohne API-Key, ueber Hugging Face):
+          #   Wissen:   deutsche Wikipedia (wikimedia/wikipedia, CC BY-SA)
+          #   Web:      deutsche Webseiten (HuggingFaceFW/fineweb-2, deu_Latn, ODC-By)
+          #   Buecher:  gemeinfreie deutsche Buecher/Zeitungen (PleIAs/German-PD)
+          #   Gespraeche: OpenAssistant (oasst1, de), GermanQuAD (Fragen + Antworten), Dolly (de)
+          # Ergebnis in daten/: tokenizer.json, train.bin (uint16), chat.bin, chat_starts.npy, meta.json
+          import json, os, random, re, sys, time
+          import numpy as np
+
+          MAX_TOKENS = int(float(os.environ.get("MAX_TOKENS", "300e6")))
+          VOCAB = int(os.environ.get("VOCAB", "32000"))
+          OUT = "daten"; os.makedirs(OUT, exist_ok=True); os.makedirs("roh", exist_ok=True)
+          T0 = time.time()
+          log = lambda m: print(f"[{time.time() - T0:6.0f}s] {m}", flush=True)
+          SPECIALS = ["<|endoftext|>", "<|nutzer|>", "<|assistent|>"]
+          CHARS = MAX_TOKENS * 4.3                      # ~4,3 Zeichen pro Token im Deutschen
+
+          from huggingface_hub import HfApi, hf_hub_download
+          import pyarrow.parquet as pq
+          api = HfApi()
+
+          def list_parquet(repo, prefix, revs=("main", "refs/convert/parquet")):
+              for rev in revs:
+                  try:
+                      fs = sorted(f for f in api.list_repo_files(repo, repo_type="dataset", revision=rev) if f.endswith(".parquet") and f.startswith(prefix))
+                      if fs: return fs, rev
+                  except Exception as e:
+                      log(f"{repo} ({rev}): {e}")
+              return [], None
+
+          def text_column(schema):
+              names = [n for n in schema.names]
+              for c in ("text", "content", "article", "body"):
+                  if c in names: return c
+              raise RuntimeError(f"keine Textspalte in {names}")
+
+          def clean(t):
+              t = re.sub(r"[ \t]+", " ", t.replace("\r", ""))
+              return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+          # ---------------------------------------------------------------- 1) Fliesstexte laden
+          SOURCES = [  # Name, Repo, Datei-Praefix, Anteil
+              ("Wikipedia", "wikimedia/wikipedia", "20231101.de/", 0.45),
+              ("Web", "HuggingFaceFW/fineweb-2", "data/deu_Latn/train/", 0.35),
+              ("Buecher", "PleIAs/German-PD", "", 0.20),
+          ]
+          raw_path = "roh/texte.txt"; total_chars = 0; per_src = {}
+          with open(raw_path, "w", encoding="utf-8") as out:
+              for name, repo, prefix, share in SOURCES:
+                  files, rev = list_parquet(repo, prefix)
+                  if not files:
+                      print(f"::warning::Quelle {name} nicht erreichbar – wird uebersprungen", flush=True); continue
+                  random.Random(1).shuffle(files) if name != "Wikipedia" else None
+                  goal, got, docs = CHARS * share, 0, 0
+                  for f in files:
+                      if got >= goal: break
+                      try:
+                          path = hf_hub_download(repo, f, repo_type="dataset", revision=rev, local_dir="roh/dl")
+                          pf = pq.ParquetFile(path); col = text_column(pf.schema_arrow)
+                          for batch in pf.iter_batches(batch_size=2000, columns=[col]):
+                              for t in batch.column(0).to_pylist():
+                                  if not t or len(t) < 300: continue
+                                  t = clean(t)
+                                  for i in range(0, len(t), 6000):            # lange Buecher in Abschnitte teilen
+                                      part = t[i:i + 6000]
+                                      out.write(json.dumps(part, ensure_ascii=False) + "\n"); got += len(part); docs += 1
+                                  if got >= goal: break
+                              if got >= goal: break
+                          os.remove(path)
+                          log(f"{name}: {got / 1e6:,.0f} Mio. Zeichen ({docs:,} Texte) – {got / max(time.time() - T0, 1) / 1e3:,.0f}k Zeichen/s")
+                      except Exception as e:
+                          log(f"{name}/{f}: {e}")
+                  per_src[name] = got; total_chars += got
+          if total_chars < float(os.environ.get("MIN_CHARS", "5e6")):
+              raise SystemExit("::error::Zu wenig Text geladen – keine Quelle erreichbar")
+          log(f"Fliesstext gesamt: {total_chars / 1e6:,.0f} Mio. Zeichen {per_src}")
+
+          # ---------------------------------------------------------------- 2) Gespraeche (Frage -> Antwort)
+          convs = []
+          def oasst():
+              files, rev = list_parquet("OpenAssistant/oasst1", "")
+              rows = []
+              for f in files:
+                  t = pq.read_table(hf_hub_download("OpenAssistant/oasst1", f, repo_type="dataset", revision=rev, local_dir="roh/dl"))
+                  rows += t.select([c for c in ("message_id", "parent_id", "text", "role", "lang", "rank") if c in t.column_names]).to_pylist()
+              kids = {}
+              for r in rows: kids.setdefault(r["parent_id"], []).append(r)
+              out = []
+              def walk(msg, hist):
+                  hist = hist + [("nutzer" if msg["role"] == "prompter" else "assistent", msg["text"])]
+                  ch = sorted(kids.get(msg["message_id"], []), key=lambda r: (r.get("rank") is None, r.get("rank") or 0))
+                  if not ch:
+                      if hist[-1][0] == "assistent": out.append(hist)
+                      return
+                  for c in ch[:2]: walk(c, hist)
+              for r in rows:
+                  if r["parent_id"] is None and r.get("lang") == "de": walk(r, [])
+              return out
+
+          def germanquad():
+              files, rev = list_parquet("deepset/germanquad", "")
+              out = []
+              for f in files:
+                  for r in pq.read_table(hf_hub_download("deepset/germanquad", f, repo_type="dataset", revision=rev, local_dir="roh/dl")).to_pylist():
+                      ans = r["answers"]; txt = ans["text"][0] if isinstance(ans, dict) else ans[0]["text"]
+                      start = (ans.get("answer_start") or [None])[0] if isinstance(ans, dict) else None
+                      ctx = r["context"].split("==\n")[-1]
+                      sent = txt
+                      if start is not None:                                   # ganzer Satz mit der Antwort
+                          c = r["context"]; a = c.rfind(". ", 0, start); b = c.find(". ", start)
+                          s2 = c[a + 2 if a >= 0 else 0: b + 1 if b >= 0 else len(c)].strip()
+                          if 15 < len(s2) < 400 and "\n" not in s2: sent = s2
+                      out.append([("nutzer", r["question"]), ("assistent", sent)])
+              return out
+
+          def dolly():
+              repo = "argilla/databricks-dolly-15k-curated-multilingual"
+              files, rev = list_parquet(repo, "")
+              files = [f for f in files if "de" in f.split("/")[-1].split("-")[0] or "/de/" in f or f.startswith("de")] or files
+              out = []
+              for f in files:
+                  t = pq.read_table(hf_hub_download(repo, f, repo_type="dataset", revision=rev, local_dir="roh/dl"))
+                  for r in t.to_pylist():
+                      ins, ctx, resp = r.get("instruction"), r.get("context"), r.get("response")
+                      if not ins or not resp or r.get("lang", "de") not in ("de", None): continue
+                      q = ins if not ctx else f"{ins}\n\n{ctx}"
+                      out.append([("nutzer", q), ("assistent", resp)])
+              return out
+
+          for name, fn in (("OpenAssistant", oasst), ("GermanQuAD", germanquad), ("Dolly", dolly)):
+              try:
+                  c = fn(); convs += c; log(f"Gespraeche {name}: {len(c):,}")
+              except Exception as e:
+                  print(f"::warning::Gespraeche {name} nicht geladen: {e}", flush=True)
+          random.Random(2).shuffle(convs)
+
+          # ---------------------------------------------------------------- 3) Eigenen deutschen Wortschatz trainieren (Byte-BPE)
+          from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers
+          tok = Tokenizer(models.BPE())
+          tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+          tok.decoder = decoders.ByteLevel()
+          def sample_iter(limit=300e6):
+              n = 0
+              with open(raw_path, encoding="utf-8") as f:
+                  for i, line in enumerate(f):
+                      if i % 3: continue
+                      t = json.loads(line); n += len(t); yield t
+                      if n > limit: break
+              for c in convs[:20000]:
+                  for _, t in c: yield t
+          trainer = trainers.BpeTrainer(vocab_size=VOCAB, special_tokens=SPECIALS, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), min_frequency=2)
+          tok.train_from_iterator(sample_iter(), trainer)
+          tok.save(os.path.join(OUT, "tokenizer.json"))
+          special = {s: tok.token_to_id(s) for s in SPECIALS}; EOS = special["<|endoftext|>"]
+          log(f"Wortschatz: {tok.get_vocab_size():,} Tokens, Sonderzeichen {special}")
+
+          # ---------------------------------------------------------------- 4) Alles in Zahlen (Tokens) umwandeln
+          n_tok = 0
+          with open(os.path.join(OUT, "train.bin"), "wb") as fo, open(raw_path, encoding="utf-8") as fi:
+              buf = []
+              def flush():
+                  global n_tok
+                  enc = tok.encode_batch(buf); arr = []
+                  for e in enc: arr.extend(e.ids); arr.append(EOS)
+                  np.array(arr, np.uint16).tofile(fo); n_tok += len(arr); buf.clear()
+              for line in fi:
+                  buf.append(json.loads(line))
+                  if len(buf) >= 4000:
+                      flush(); nb = globals().get("_nb", 0) + 1; globals()["_nb"] = nb
+                      if nb % 20 == 0: log(f"Texte: {n_tok / 1e6:,.0f} Mio. Tokens")
+                  if n_tok >= MAX_TOKENS: break
+              if buf: flush()
+          os.remove(raw_path)
+
+          def fmt_conv(c):
+              return "".join(f"<|{role}|>{text.strip()}\n" for role, text in c)
+          ids, starts = [], []
+          for c in convs:
+              starts.append(len(ids)); ids.extend(tok.encode(fmt_conv(c)).ids); ids.append(EOS)
+          np.array(ids, np.uint16).tofile(os.path.join(OUT, "chat.bin")); np.save(os.path.join(OUT, "chat_starts.npy"), np.array(starts, np.int64))
+          json.dump({"vocab_size": tok.get_vocab_size(), "special": special, "train_tokens": n_tok, "chat_tokens": len(ids),
+                     "conversations": len(convs), "sources_chars": per_src}, open(os.path.join(OUT, "meta.json"), "w"), ensure_ascii=False)
+          if convs: log("Beispiel-Gespraech: " + fmt_conv(convs[0])[:300].replace("\n", " ⏎ "))
+          log(f"FERTIG: {n_tok / 1e6:,.0f} Mio. Text-Tokens, {len(convs):,} Gespraeche ({len(ids) / 1e6:,.1f} Mio. Tokens)")
+          GLASWORT_EOF
+          python prep.py
+          rm -rf roh
+          ls -la daten
+
+  train1:
+    name: "Training Etappe 1"
+    needs: daten
+    if: ${{ !cancelled() && needs.daten.result == 'success' && fromJSON(inputs.etappen || '4') >= 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TRAIN_MINUTES: ${{ inputs.minuten || '320' }}
+      SIZE: ${{ inputs.groesse || '100M' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: PyTorch installieren
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install numpy tokenizers
+      - name: Trainingstexte aus dem Cache holen
+        uses: actions/cache/restore@v4
+        with:
+          path: daten
+          key: glaswort-daten-v1
+          fail-on-cache-miss: true
+      - name: Letzten Stand aus früherem Lauf holen (Weitertrainieren)
+        if: ${{ inputs.neu_starten != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ckpt_in
+          for id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --status success --limit 30 --json databaseId -q '.[].databaseId'); do
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n checkpoint-final -D ckpt_in 2>/dev/null; then
+              echo "Weiter mit dem Stand aus Lauf $id"; break
+            fi
+          done
+          ls -la ckpt_in || true
+      - name: Trainingsskript schreiben
+        run: |
+          cat > train.py <<'GLASWORT_EOF'
+          # GlasWort – eigenes deutsches Sprachmodell, von 0 trainiert (Transformer wie GPT: RoPE, RMSNorm, SwiGLU).
+          # Lernt auf vielen verschiedenen Texten (Wikipedia, Web, Buecher) das naechste Wort vorherzusagen und
+          # nebenbei auf deutschen Gespraechen (Frage -> Antwort), damit es im Chat antwortet statt nur fortzusetzen.
+          # Laeuft in Etappen und setzt automatisch beim letzten Checkpoint fort.
+          import json, math, os, time
+          import numpy as np
+          import torch, torch.nn as nn, torch.nn.functional as F
+
+          T0 = time.time()
+          torch.set_num_threads(os.cpu_count() or 4)
+          torch.manual_seed(int(time.time()))
+          MINUTES = float(os.environ.get("TRAIN_MINUTES", "320"))
+          SIZE    = os.environ.get("SIZE", "100M")
+          DATA    = os.environ.get("DATA", "daten")
+          CKPT_IN = os.environ.get("CKPT_IN", "ckpt_in/ckpt.pt")
+          OUT     = os.environ.get("OUT", "out")
+          CHAT_FRAC = float(os.environ.get("CHAT_FRAC", "0.15"))
+          CTX = int(os.environ.get("CTX", "512"))
+          RESERVE = float(os.environ.get("RESERVE", "6"))
+          CONFIGS = {  # d_model, Schichten, Koepfe, FFN-Breite
+              "100M": (768, 12, 12, 2048), "50M": (512, 10, 8, 1408), "25M": (384, 8, 6, 1024), "tiny": (64, 2, 2, 128),
+          }
+          os.makedirs(OUT, exist_ok=True)
+          elapsed = lambda: (time.time() - T0) / 60
+          log = lambda m: print(f"[{elapsed():6.1f} min] {m}", flush=True)
+
+          # ---------------------------------------------------------------- Daten
+          meta_d = json.load(open(os.path.join(DATA, "meta.json")))
+          SPECIAL = meta_d["special"]; V = meta_d["vocab_size"]; EOS = SPECIAL["<|endoftext|>"]
+          train_tok = np.memmap(os.path.join(DATA, "train.bin"), dtype=np.uint16, mode="r")
+          chat_tok = np.memmap(os.path.join(DATA, "chat.bin"), dtype=np.uint16, mode="r") if os.path.getsize(os.path.join(DATA, "chat.bin")) > 4 * CTX else None
+          chat_starts = np.load(os.path.join(DATA, "chat_starts.npy")) if chat_tok is not None else None
+          if chat_starts is not None: chat_starts = chat_starts[chat_starts < len(chat_tok) - CTX - 1]
+          log(f"Texte: {len(train_tok):,} Tokens | Gespraeche: {0 if chat_tok is None else len(chat_tok):,} Tokens | Wortschatz {V:,}")
+
+          def get_batch(B):
+              xs = []
+              for _ in range(B):
+                  if chat_tok is not None and len(chat_starts) and np.random.rand() < CHAT_FRAC:
+                      s = int(chat_starts[np.random.randint(len(chat_starts))]); src = chat_tok
+                  else:
+                      s = np.random.randint(0, len(train_tok) - CTX - 1); src = train_tok
+                  xs.append(torch.from_numpy(src[s:s + CTX + 1].astype(np.int64)))
+              b = torch.stack(xs)
+              return b[:, :-1], b[:, 1:]
+
+          # ---------------------------------------------------------------- Modell
+          def rope_tables(T, hd, base=10000.0):
+              inv = 1.0 / (base ** (torch.arange(0, hd, 2).float() / hd))
+              ang = torch.outer(torch.arange(T).float(), inv)            # [T, hd/2]
+              return ang.cos(), ang.sin()
+
+          def apply_rope(x, cos, sin):                                   # x [B,H,T,hd]; Paare (2i, 2i+1)
+              x1, x2 = x[..., 0::2], x[..., 1::2]
+              return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
+
+          class RMSNorm(nn.Module):
+              def __init__(s, d): super().__init__(); s.w = nn.Parameter(torch.ones(d))
+              def forward(s, x): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * s.w
+
+          class Block(nn.Module):
+              def __init__(s, d, h, f):
+                  super().__init__(); s.h = h
+                  s.n1 = RMSNorm(d); s.qkv = nn.Linear(d, 3 * d, bias=False); s.o = nn.Linear(d, d, bias=False)
+                  s.n2 = RMSNorm(d); s.w13 = nn.Linear(d, 2 * f, bias=False); s.w2 = nn.Linear(f, d, bias=False)
+              def forward(s, x, cos, sin):
+                  B, T, D = x.shape
+                  q, k, v = s.qkv(s.n1(x)).view(B, T, 3, s.h, D // s.h).permute(2, 0, 3, 1, 4)
+                  q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+                  x = x + s.o(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, D))
+                  a, b = s.w13(s.n2(x)).chunk(2, -1)
+                  return x + s.w2(F.silu(a) * b)
+
+          class GPT(nn.Module):
+              def __init__(s, size):
+                  super().__init__()
+                  d, L, h, f = CONFIGS[size]; s.cfg = dict(d=d, L=L, h=h, f=f)
+                  s.emb = nn.Embedding(V, d); s.blocks = nn.ModuleList([Block(d, h, f) for _ in range(L)]); s.nf = RMSNorm(d)
+                  cos, sin = rope_tables(CTX, d // h); s.register_buffer("cos", cos, False); s.register_buffer("sin", sin, False)
+                  for n, p in s.named_parameters():
+                      if p.dim() == 2: nn.init.normal_(p, 0, 0.02 / (math.sqrt(2 * L) if n.endswith(("o.weight", "w2.weight")) else 1))
+              def forward(s, x):
+                  T = x.shape[1]; h = s.emb(x)
+                  for b in s.blocks: h = b(h, s.cos[:T], s.sin[:T])
+                  return s.nf(h) @ s.emb.weight.T                           # Ausgabe teilt sich die Gewichte mit der Eingabe
+
+          model = GPT(SIZE)
+          NPARAM = sum(p.numel() for p in model.parameters())
+          decay = [p for p in model.parameters() if p.dim() == 2]; nodecay = [p for p in model.parameters() if p.dim() < 2]
+          LR = {"100M": 6e-4, "50M": 8e-4, "25M": 1e-3, "tiny": 3e-3}[SIZE]
+          opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": nodecay, "weight_decay": 0.0}], lr=LR, betas=(0.9, 0.95))
+          state = {"step": 0, "tokens": 0, "hours": 0.0, "etappen": 0, "loss": None}
+          if os.path.exists(CKPT_IN):
+              ck = torch.load(CKPT_IN, map_location="cpu", weights_only=False)
+              if ck.get("size") == SIZE and ck.get("vocab") == V:
+                  model.load_state_dict(ck["model"]); state = ck["state"]          # Optimizer startet neu (kleinere Checkpoints)
+                  log(f"Fortsetzung: {state['tokens']:,} Tokens bisher gelernt ({state['hours']:.1f} h)")
+              else:
+                  print("::warning::Checkpoint passt nicht (andere Groesse/Wortschatz) – Neustart bei 0", flush=True)
+          else:
+              log("Kein Checkpoint – Start bei 0 mit zufaelligen Gewichten")
+          log(f"Modell {SIZE}: {NPARAM:,} Parameter, Kontext {CTX} Tokens")
+
+          # ---------------------------------------------------------------- Textprobe (zeigt den Lernfortschritt im Log)
+          def tok_id(s): return SPECIAL[s]
+          from tokenizers import Tokenizer
+          TOK = Tokenizer.from_file(os.path.join(DATA, "tokenizer.json"))
+
+          @torch.no_grad()
+          def sample(prompt, n=40, temp=0.7):
+              model.eval()
+              ids = TOK.encode(prompt).ids
+              for _ in range(n):
+                  logits = model(torch.tensor([ids[-CTX:]]))[0, -1] / temp
+                  nxt = int(torch.multinomial(F.softmax(logits, -1), 1))
+                  if nxt == EOS: break
+                  ids.append(nxt)
+              model.train()
+              return TOK.decode(ids, skip_special_tokens=False)
+
+          PROBES = ["Die Hauptstadt von Deutschland ist", "<|nutzer|>Was ist die Hauptstadt von Frankreich?\n<|assistent|>"]
+
+          # ---------------------------------------------------------------- Training
+          MICRO_B = int(os.environ.get("MICRO_B", "8")); ACCUM = int(os.environ.get("ACCUM", "4"))
+          t_start = time.time(); tok0 = state["tokens"]; step_local = 0; last_save = time.time(); last_probe = time.time() - 1500
+          budget = MINUTES - elapsed() - RESERVE                                     # Reserve fuer Export
+          loss_avg = None
+          while elapsed() < MINUTES - RESERVE:
+              frac = (time.time() - t_start) / 60 / max(budget, 1)
+              warm = min(1.0, (step_local + 1) / 100) if state["step"] > step_local else min(1.0, (state["step"] + 1) / 200)
+              lr = LR * warm * (1.0 if frac < 0.85 else max(0.1, 1 - (frac - 0.85) / 0.15 * 0.9))   # am Etappenende abkuehlen
+              for g in opt.param_groups: g["lr"] = lr
+              opt.zero_grad(set_to_none=True); tot = 0.0
+              for _ in range(ACCUM):
+                  x, y = get_batch(MICRO_B)
+                  loss = F.cross_entropy(model(x).view(-1, V), y.reshape(-1)) / ACCUM
+                  loss.backward(); tot += loss.item()
+              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+              state["step"] += 1; step_local += 1; state["tokens"] += MICRO_B * ACCUM * CTX
+              loss_avg = tot if loss_avg is None else 0.95 * loss_avg + 0.05 * tot
+              if step_local % 10 == 0:
+                  tps = (state["tokens"] - tok0) / (time.time() - t_start)
+                  log(f"Schritt {state['step']:,} | Loss {loss_avg:.3f} | {tps:,.0f} Tokens/s | gesamt {state['tokens'] / 1e6:,.1f} Mio. Tokens | lr {lr:.1e}")
+              if time.time() - last_probe > 1800:
+                  for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+                  last_probe = time.time()
+              if time.time() - last_save > 1800:
+                  state["loss"] = loss_avg
+                  torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+                  last_save = time.time()
+
+          state["hours"] += (time.time() - t_start) / 3600; state["etappen"] += 1; state["loss"] = loss_avg
+          torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+          for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+
+          # ---------------------------------------------------------------- Export fuer die App (8-Bit, je Zeile skaliert)
+          @torch.no_grad()
+          def export():
+              model.eval(); entries, blobs, off = [], [], 0
+              def q8(name, w):                                               # w [rows, cols]
+                  nonlocal off
+                  s = (w.abs().amax(1) / 127).clamp(min=1e-8); q = torch.round(w / s[:, None]).clamp(-127, 127).to(torch.int8)
+                  for suffix, arr in (("q", q.numpy()), ("s", s.float().numpy())):
+                      b = arr.tobytes(); pad = (-len(b)) % 4
+                      entries.append({"name": f"{name}.{suffix}", "dtype": "i8" if suffix == "q" else "f32", "shape": list(arr.shape), "offset": off})
+                      blobs.append(b + b"\0" * pad); off += len(b) + pad
+                  return (q.float() * s[:, None])
+              def f32(name, w):
+                  nonlocal off
+                  b = w.float().numpy().tobytes()
+                  entries.append({"name": name, "dtype": "f32", "shape": list(w.shape), "offset": off}); blobs.append(b); off += len(b)
+                  return w
+              deq = GPT(SIZE); sd = {}
+              sd["emb.weight"] = q8("emb", model.emb.weight)
+              for i, b in enumerate(model.blocks):
+                  sd[f"blocks.{i}.n1.w"] = f32(f"b{i}.n1", b.n1.w); sd[f"blocks.{i}.qkv.weight"] = q8(f"b{i}.qkv", b.qkv.weight)
+                  sd[f"blocks.{i}.o.weight"] = q8(f"b{i}.o", b.o.weight); sd[f"blocks.{i}.n2.w"] = f32(f"b{i}.n2", b.n2.w)
+                  sd[f"blocks.{i}.w13.weight"] = q8(f"b{i}.w13", b.w13.weight); sd[f"blocks.{i}.w2.weight"] = q8(f"b{i}.w2", b.w2.weight)
+              sd["nf.w"] = f32("nf", model.nf.w)
+              with open(os.path.join(OUT, "model.bin"), "wb") as f:
+                  for b in blobs: f.write(b)
+              # Referenz mit den 8-Bit-Gewichten (zum Pruefen der JS-Engine)
+              deq.load_state_dict(sd, strict=False); deq.eval()
+              ids = TOK.encode("<|nutzer|>Wer war Goethe?\n<|assistent|>").ids
+              ref = deq(torch.tensor([ids]))[0]
+              meta = {"name": "GlasWort", "size": SIZE, **model.cfg, "vocab": V, "ctx": CTX, "params": NPARAM, "special": SPECIAL,
+                      "tokens": state["tokens"], "steps": state["step"], "hours": round(state["hours"], 2), "etappen": state["etappen"],
+                      "loss": round(loss_avg or 0, 3), "tensors": entries,
+                      "test": {"ids": ids, "last": ref[-1, :16].tolist(), "first": ref[0, :16].tolist()}}
+              json.dump(meta, open(os.path.join(OUT, "model.json"), "w"), ensure_ascii=False)
+              with open(os.path.join(OUT, "proben.txt"), "w") as f:
+                  for p in PROBES + ["Berlin ist", "<|nutzer|>Wer war Albert Einstein?\n<|assistent|>", "<|nutzer|>Erzähl mir etwas über Hunde.\n<|assistent|>"]:
+                      f.write(sample(p, 60) + "\n\n---\n\n")
+              log(f"Export: {off / 1e6:.0f} MB (8 Bit), {NPARAM:,} Parameter, Loss {loss_avg:.3f}, {state['tokens'] / 1e6:,.1f} Mio. Tokens")
+          export()
+          GLASWORT_EOF
+      - name: "Trainieren (Etappe 1)"
+        run: python train.py
+      - name: Ergebnis zusammenstellen
+        run: cp daten/tokenizer.json out/ && echo "===== Textproben =====" && cat out/proben.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ckpt-1
+          path: out/ckpt.pt
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modell-etappe-1
+          path: |
+            out/model.json
+            out/model.bin
+            out/tokenizer.json
+            out/proben.txt
+          retention-days: 14
+
+  train2:
+    name: "Training Etappe 2"
+    needs: [daten, train1]
+    if: ${{ !cancelled() && needs.daten.result == 'success' && needs.train1.result == 'success' && fromJSON(inputs.etappen || '4') >= 2 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TRAIN_MINUTES: ${{ inputs.minuten || '320' }}
+      SIZE: ${{ inputs.groesse || '100M' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: PyTorch installieren
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install numpy tokenizers
+      - name: Trainingstexte aus dem Cache holen
+        uses: actions/cache/restore@v4
+        with:
+          path: daten
+          key: glaswort-daten-v1
+          fail-on-cache-miss: true
+      - name: Stand aus Etappe 1 holen
+        uses: actions/download-artifact@v4
+        with:
+          name: ckpt-1
+          path: ckpt_in
+      - name: Trainingsskript schreiben
+        run: |
+          cat > train.py <<'GLASWORT_EOF'
+          # GlasWort – eigenes deutsches Sprachmodell, von 0 trainiert (Transformer wie GPT: RoPE, RMSNorm, SwiGLU).
+          # Lernt auf vielen verschiedenen Texten (Wikipedia, Web, Buecher) das naechste Wort vorherzusagen und
+          # nebenbei auf deutschen Gespraechen (Frage -> Antwort), damit es im Chat antwortet statt nur fortzusetzen.
+          # Laeuft in Etappen und setzt automatisch beim letzten Checkpoint fort.
+          import json, math, os, time
+          import numpy as np
+          import torch, torch.nn as nn, torch.nn.functional as F
+
+          T0 = time.time()
+          torch.set_num_threads(os.cpu_count() or 4)
+          torch.manual_seed(int(time.time()))
+          MINUTES = float(os.environ.get("TRAIN_MINUTES", "320"))
+          SIZE    = os.environ.get("SIZE", "100M")
+          DATA    = os.environ.get("DATA", "daten")
+          CKPT_IN = os.environ.get("CKPT_IN", "ckpt_in/ckpt.pt")
+          OUT     = os.environ.get("OUT", "out")
+          CHAT_FRAC = float(os.environ.get("CHAT_FRAC", "0.15"))
+          CTX = int(os.environ.get("CTX", "512"))
+          RESERVE = float(os.environ.get("RESERVE", "6"))
+          CONFIGS = {  # d_model, Schichten, Koepfe, FFN-Breite
+              "100M": (768, 12, 12, 2048), "50M": (512, 10, 8, 1408), "25M": (384, 8, 6, 1024), "tiny": (64, 2, 2, 128),
+          }
+          os.makedirs(OUT, exist_ok=True)
+          elapsed = lambda: (time.time() - T0) / 60
+          log = lambda m: print(f"[{elapsed():6.1f} min] {m}", flush=True)
+
+          # ---------------------------------------------------------------- Daten
+          meta_d = json.load(open(os.path.join(DATA, "meta.json")))
+          SPECIAL = meta_d["special"]; V = meta_d["vocab_size"]; EOS = SPECIAL["<|endoftext|>"]
+          train_tok = np.memmap(os.path.join(DATA, "train.bin"), dtype=np.uint16, mode="r")
+          chat_tok = np.memmap(os.path.join(DATA, "chat.bin"), dtype=np.uint16, mode="r") if os.path.getsize(os.path.join(DATA, "chat.bin")) > 4 * CTX else None
+          chat_starts = np.load(os.path.join(DATA, "chat_starts.npy")) if chat_tok is not None else None
+          if chat_starts is not None: chat_starts = chat_starts[chat_starts < len(chat_tok) - CTX - 1]
+          log(f"Texte: {len(train_tok):,} Tokens | Gespraeche: {0 if chat_tok is None else len(chat_tok):,} Tokens | Wortschatz {V:,}")
+
+          def get_batch(B):
+              xs = []
+              for _ in range(B):
+                  if chat_tok is not None and len(chat_starts) and np.random.rand() < CHAT_FRAC:
+                      s = int(chat_starts[np.random.randint(len(chat_starts))]); src = chat_tok
+                  else:
+                      s = np.random.randint(0, len(train_tok) - CTX - 1); src = train_tok
+                  xs.append(torch.from_numpy(src[s:s + CTX + 1].astype(np.int64)))
+              b = torch.stack(xs)
+              return b[:, :-1], b[:, 1:]
+
+          # ---------------------------------------------------------------- Modell
+          def rope_tables(T, hd, base=10000.0):
+              inv = 1.0 / (base ** (torch.arange(0, hd, 2).float() / hd))
+              ang = torch.outer(torch.arange(T).float(), inv)            # [T, hd/2]
+              return ang.cos(), ang.sin()
+
+          def apply_rope(x, cos, sin):                                   # x [B,H,T,hd]; Paare (2i, 2i+1)
+              x1, x2 = x[..., 0::2], x[..., 1::2]
+              return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
+
+          class RMSNorm(nn.Module):
+              def __init__(s, d): super().__init__(); s.w = nn.Parameter(torch.ones(d))
+              def forward(s, x): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * s.w
+
+          class Block(nn.Module):
+              def __init__(s, d, h, f):
+                  super().__init__(); s.h = h
+                  s.n1 = RMSNorm(d); s.qkv = nn.Linear(d, 3 * d, bias=False); s.o = nn.Linear(d, d, bias=False)
+                  s.n2 = RMSNorm(d); s.w13 = nn.Linear(d, 2 * f, bias=False); s.w2 = nn.Linear(f, d, bias=False)
+              def forward(s, x, cos, sin):
+                  B, T, D = x.shape
+                  q, k, v = s.qkv(s.n1(x)).view(B, T, 3, s.h, D // s.h).permute(2, 0, 3, 1, 4)
+                  q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+                  x = x + s.o(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, D))
+                  a, b = s.w13(s.n2(x)).chunk(2, -1)
+                  return x + s.w2(F.silu(a) * b)
+
+          class GPT(nn.Module):
+              def __init__(s, size):
+                  super().__init__()
+                  d, L, h, f = CONFIGS[size]; s.cfg = dict(d=d, L=L, h=h, f=f)
+                  s.emb = nn.Embedding(V, d); s.blocks = nn.ModuleList([Block(d, h, f) for _ in range(L)]); s.nf = RMSNorm(d)
+                  cos, sin = rope_tables(CTX, d // h); s.register_buffer("cos", cos, False); s.register_buffer("sin", sin, False)
+                  for n, p in s.named_parameters():
+                      if p.dim() == 2: nn.init.normal_(p, 0, 0.02 / (math.sqrt(2 * L) if n.endswith(("o.weight", "w2.weight")) else 1))
+              def forward(s, x):
+                  T = x.shape[1]; h = s.emb(x)
+                  for b in s.blocks: h = b(h, s.cos[:T], s.sin[:T])
+                  return s.nf(h) @ s.emb.weight.T                           # Ausgabe teilt sich die Gewichte mit der Eingabe
+
+          model = GPT(SIZE)
+          NPARAM = sum(p.numel() for p in model.parameters())
+          decay = [p for p in model.parameters() if p.dim() == 2]; nodecay = [p for p in model.parameters() if p.dim() < 2]
+          LR = {"100M": 6e-4, "50M": 8e-4, "25M": 1e-3, "tiny": 3e-3}[SIZE]
+          opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": nodecay, "weight_decay": 0.0}], lr=LR, betas=(0.9, 0.95))
+          state = {"step": 0, "tokens": 0, "hours": 0.0, "etappen": 0, "loss": None}
+          if os.path.exists(CKPT_IN):
+              ck = torch.load(CKPT_IN, map_location="cpu", weights_only=False)
+              if ck.get("size") == SIZE and ck.get("vocab") == V:
+                  model.load_state_dict(ck["model"]); state = ck["state"]          # Optimizer startet neu (kleinere Checkpoints)
+                  log(f"Fortsetzung: {state['tokens']:,} Tokens bisher gelernt ({state['hours']:.1f} h)")
+              else:
+                  print("::warning::Checkpoint passt nicht (andere Groesse/Wortschatz) – Neustart bei 0", flush=True)
+          else:
+              log("Kein Checkpoint – Start bei 0 mit zufaelligen Gewichten")
+          log(f"Modell {SIZE}: {NPARAM:,} Parameter, Kontext {CTX} Tokens")
+
+          # ---------------------------------------------------------------- Textprobe (zeigt den Lernfortschritt im Log)
+          def tok_id(s): return SPECIAL[s]
+          from tokenizers import Tokenizer
+          TOK = Tokenizer.from_file(os.path.join(DATA, "tokenizer.json"))
+
+          @torch.no_grad()
+          def sample(prompt, n=40, temp=0.7):
+              model.eval()
+              ids = TOK.encode(prompt).ids
+              for _ in range(n):
+                  logits = model(torch.tensor([ids[-CTX:]]))[0, -1] / temp
+                  nxt = int(torch.multinomial(F.softmax(logits, -1), 1))
+                  if nxt == EOS: break
+                  ids.append(nxt)
+              model.train()
+              return TOK.decode(ids, skip_special_tokens=False)
+
+          PROBES = ["Die Hauptstadt von Deutschland ist", "<|nutzer|>Was ist die Hauptstadt von Frankreich?\n<|assistent|>"]
+
+          # ---------------------------------------------------------------- Training
+          MICRO_B = int(os.environ.get("MICRO_B", "8")); ACCUM = int(os.environ.get("ACCUM", "4"))
+          t_start = time.time(); tok0 = state["tokens"]; step_local = 0; last_save = time.time(); last_probe = time.time() - 1500
+          budget = MINUTES - elapsed() - RESERVE                                     # Reserve fuer Export
+          loss_avg = None
+          while elapsed() < MINUTES - RESERVE:
+              frac = (time.time() - t_start) / 60 / max(budget, 1)
+              warm = min(1.0, (step_local + 1) / 100) if state["step"] > step_local else min(1.0, (state["step"] + 1) / 200)
+              lr = LR * warm * (1.0 if frac < 0.85 else max(0.1, 1 - (frac - 0.85) / 0.15 * 0.9))   # am Etappenende abkuehlen
+              for g in opt.param_groups: g["lr"] = lr
+              opt.zero_grad(set_to_none=True); tot = 0.0
+              for _ in range(ACCUM):
+                  x, y = get_batch(MICRO_B)
+                  loss = F.cross_entropy(model(x).view(-1, V), y.reshape(-1)) / ACCUM
+                  loss.backward(); tot += loss.item()
+              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+              state["step"] += 1; step_local += 1; state["tokens"] += MICRO_B * ACCUM * CTX
+              loss_avg = tot if loss_avg is None else 0.95 * loss_avg + 0.05 * tot
+              if step_local % 10 == 0:
+                  tps = (state["tokens"] - tok0) / (time.time() - t_start)
+                  log(f"Schritt {state['step']:,} | Loss {loss_avg:.3f} | {tps:,.0f} Tokens/s | gesamt {state['tokens'] / 1e6:,.1f} Mio. Tokens | lr {lr:.1e}")
+              if time.time() - last_probe > 1800:
+                  for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+                  last_probe = time.time()
+              if time.time() - last_save > 1800:
+                  state["loss"] = loss_avg
+                  torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+                  last_save = time.time()
+
+          state["hours"] += (time.time() - t_start) / 3600; state["etappen"] += 1; state["loss"] = loss_avg
+          torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+          for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+
+          # ---------------------------------------------------------------- Export fuer die App (8-Bit, je Zeile skaliert)
+          @torch.no_grad()
+          def export():
+              model.eval(); entries, blobs, off = [], [], 0
+              def q8(name, w):                                               # w [rows, cols]
+                  nonlocal off
+                  s = (w.abs().amax(1) / 127).clamp(min=1e-8); q = torch.round(w / s[:, None]).clamp(-127, 127).to(torch.int8)
+                  for suffix, arr in (("q", q.numpy()), ("s", s.float().numpy())):
+                      b = arr.tobytes(); pad = (-len(b)) % 4
+                      entries.append({"name": f"{name}.{suffix}", "dtype": "i8" if suffix == "q" else "f32", "shape": list(arr.shape), "offset": off})
+                      blobs.append(b + b"\0" * pad); off += len(b) + pad
+                  return (q.float() * s[:, None])
+              def f32(name, w):
+                  nonlocal off
+                  b = w.float().numpy().tobytes()
+                  entries.append({"name": name, "dtype": "f32", "shape": list(w.shape), "offset": off}); blobs.append(b); off += len(b)
+                  return w
+              deq = GPT(SIZE); sd = {}
+              sd["emb.weight"] = q8("emb", model.emb.weight)
+              for i, b in enumerate(model.blocks):
+                  sd[f"blocks.{i}.n1.w"] = f32(f"b{i}.n1", b.n1.w); sd[f"blocks.{i}.qkv.weight"] = q8(f"b{i}.qkv", b.qkv.weight)
+                  sd[f"blocks.{i}.o.weight"] = q8(f"b{i}.o", b.o.weight); sd[f"blocks.{i}.n2.w"] = f32(f"b{i}.n2", b.n2.w)
+                  sd[f"blocks.{i}.w13.weight"] = q8(f"b{i}.w13", b.w13.weight); sd[f"blocks.{i}.w2.weight"] = q8(f"b{i}.w2", b.w2.weight)
+              sd["nf.w"] = f32("nf", model.nf.w)
+              with open(os.path.join(OUT, "model.bin"), "wb") as f:
+                  for b in blobs: f.write(b)
+              # Referenz mit den 8-Bit-Gewichten (zum Pruefen der JS-Engine)
+              deq.load_state_dict(sd, strict=False); deq.eval()
+              ids = TOK.encode("<|nutzer|>Wer war Goethe?\n<|assistent|>").ids
+              ref = deq(torch.tensor([ids]))[0]
+              meta = {"name": "GlasWort", "size": SIZE, **model.cfg, "vocab": V, "ctx": CTX, "params": NPARAM, "special": SPECIAL,
+                      "tokens": state["tokens"], "steps": state["step"], "hours": round(state["hours"], 2), "etappen": state["etappen"],
+                      "loss": round(loss_avg or 0, 3), "tensors": entries,
+                      "test": {"ids": ids, "last": ref[-1, :16].tolist(), "first": ref[0, :16].tolist()}}
+              json.dump(meta, open(os.path.join(OUT, "model.json"), "w"), ensure_ascii=False)
+              with open(os.path.join(OUT, "proben.txt"), "w") as f:
+                  for p in PROBES + ["Berlin ist", "<|nutzer|>Wer war Albert Einstein?\n<|assistent|>", "<|nutzer|>Erzähl mir etwas über Hunde.\n<|assistent|>"]:
+                      f.write(sample(p, 60) + "\n\n---\n\n")
+              log(f"Export: {off / 1e6:.0f} MB (8 Bit), {NPARAM:,} Parameter, Loss {loss_avg:.3f}, {state['tokens'] / 1e6:,.1f} Mio. Tokens")
+          export()
+          GLASWORT_EOF
+      - name: "Trainieren (Etappe 2)"
+        run: python train.py
+      - name: Ergebnis zusammenstellen
+        run: cp daten/tokenizer.json out/ && echo "===== Textproben =====" && cat out/proben.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ckpt-2
+          path: out/ckpt.pt
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modell-etappe-2
+          path: |
+            out/model.json
+            out/model.bin
+            out/tokenizer.json
+            out/proben.txt
+          retention-days: 14
+
+  train3:
+    name: "Training Etappe 3"
+    needs: [daten, train2]
+    if: ${{ !cancelled() && needs.daten.result == 'success' && needs.train2.result == 'success' && fromJSON(inputs.etappen || '4') >= 3 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TRAIN_MINUTES: ${{ inputs.minuten || '320' }}
+      SIZE: ${{ inputs.groesse || '100M' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: PyTorch installieren
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install numpy tokenizers
+      - name: Trainingstexte aus dem Cache holen
+        uses: actions/cache/restore@v4
+        with:
+          path: daten
+          key: glaswort-daten-v1
+          fail-on-cache-miss: true
+      - name: Stand aus Etappe 2 holen
+        uses: actions/download-artifact@v4
+        with:
+          name: ckpt-2
+          path: ckpt_in
+      - name: Trainingsskript schreiben
+        run: |
+          cat > train.py <<'GLASWORT_EOF'
+          # GlasWort – eigenes deutsches Sprachmodell, von 0 trainiert (Transformer wie GPT: RoPE, RMSNorm, SwiGLU).
+          # Lernt auf vielen verschiedenen Texten (Wikipedia, Web, Buecher) das naechste Wort vorherzusagen und
+          # nebenbei auf deutschen Gespraechen (Frage -> Antwort), damit es im Chat antwortet statt nur fortzusetzen.
+          # Laeuft in Etappen und setzt automatisch beim letzten Checkpoint fort.
+          import json, math, os, time
+          import numpy as np
+          import torch, torch.nn as nn, torch.nn.functional as F
+
+          T0 = time.time()
+          torch.set_num_threads(os.cpu_count() or 4)
+          torch.manual_seed(int(time.time()))
+          MINUTES = float(os.environ.get("TRAIN_MINUTES", "320"))
+          SIZE    = os.environ.get("SIZE", "100M")
+          DATA    = os.environ.get("DATA", "daten")
+          CKPT_IN = os.environ.get("CKPT_IN", "ckpt_in/ckpt.pt")
+          OUT     = os.environ.get("OUT", "out")
+          CHAT_FRAC = float(os.environ.get("CHAT_FRAC", "0.15"))
+          CTX = int(os.environ.get("CTX", "512"))
+          RESERVE = float(os.environ.get("RESERVE", "6"))
+          CONFIGS = {  # d_model, Schichten, Koepfe, FFN-Breite
+              "100M": (768, 12, 12, 2048), "50M": (512, 10, 8, 1408), "25M": (384, 8, 6, 1024), "tiny": (64, 2, 2, 128),
+          }
+          os.makedirs(OUT, exist_ok=True)
+          elapsed = lambda: (time.time() - T0) / 60
+          log = lambda m: print(f"[{elapsed():6.1f} min] {m}", flush=True)
+
+          # ---------------------------------------------------------------- Daten
+          meta_d = json.load(open(os.path.join(DATA, "meta.json")))
+          SPECIAL = meta_d["special"]; V = meta_d["vocab_size"]; EOS = SPECIAL["<|endoftext|>"]
+          train_tok = np.memmap(os.path.join(DATA, "train.bin"), dtype=np.uint16, mode="r")
+          chat_tok = np.memmap(os.path.join(DATA, "chat.bin"), dtype=np.uint16, mode="r") if os.path.getsize(os.path.join(DATA, "chat.bin")) > 4 * CTX else None
+          chat_starts = np.load(os.path.join(DATA, "chat_starts.npy")) if chat_tok is not None else None
+          if chat_starts is not None: chat_starts = chat_starts[chat_starts < len(chat_tok) - CTX - 1]
+          log(f"Texte: {len(train_tok):,} Tokens | Gespraeche: {0 if chat_tok is None else len(chat_tok):,} Tokens | Wortschatz {V:,}")
+
+          def get_batch(B):
+              xs = []
+              for _ in range(B):
+                  if chat_tok is not None and len(chat_starts) and np.random.rand() < CHAT_FRAC:
+                      s = int(chat_starts[np.random.randint(len(chat_starts))]); src = chat_tok
+                  else:
+                      s = np.random.randint(0, len(train_tok) - CTX - 1); src = train_tok
+                  xs.append(torch.from_numpy(src[s:s + CTX + 1].astype(np.int64)))
+              b = torch.stack(xs)
+              return b[:, :-1], b[:, 1:]
+
+          # ---------------------------------------------------------------- Modell
+          def rope_tables(T, hd, base=10000.0):
+              inv = 1.0 / (base ** (torch.arange(0, hd, 2).float() / hd))
+              ang = torch.outer(torch.arange(T).float(), inv)            # [T, hd/2]
+              return ang.cos(), ang.sin()
+
+          def apply_rope(x, cos, sin):                                   # x [B,H,T,hd]; Paare (2i, 2i+1)
+              x1, x2 = x[..., 0::2], x[..., 1::2]
+              return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
+
+          class RMSNorm(nn.Module):
+              def __init__(s, d): super().__init__(); s.w = nn.Parameter(torch.ones(d))
+              def forward(s, x): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * s.w
+
+          class Block(nn.Module):
+              def __init__(s, d, h, f):
+                  super().__init__(); s.h = h
+                  s.n1 = RMSNorm(d); s.qkv = nn.Linear(d, 3 * d, bias=False); s.o = nn.Linear(d, d, bias=False)
+                  s.n2 = RMSNorm(d); s.w13 = nn.Linear(d, 2 * f, bias=False); s.w2 = nn.Linear(f, d, bias=False)
+              def forward(s, x, cos, sin):
+                  B, T, D = x.shape
+                  q, k, v = s.qkv(s.n1(x)).view(B, T, 3, s.h, D // s.h).permute(2, 0, 3, 1, 4)
+                  q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+                  x = x + s.o(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, D))
+                  a, b = s.w13(s.n2(x)).chunk(2, -1)
+                  return x + s.w2(F.silu(a) * b)
+
+          class GPT(nn.Module):
+              def __init__(s, size):
+                  super().__init__()
+                  d, L, h, f = CONFIGS[size]; s.cfg = dict(d=d, L=L, h=h, f=f)
+                  s.emb = nn.Embedding(V, d); s.blocks = nn.ModuleList([Block(d, h, f) for _ in range(L)]); s.nf = RMSNorm(d)
+                  cos, sin = rope_tables(CTX, d // h); s.register_buffer("cos", cos, False); s.register_buffer("sin", sin, False)
+                  for n, p in s.named_parameters():
+                      if p.dim() == 2: nn.init.normal_(p, 0, 0.02 / (math.sqrt(2 * L) if n.endswith(("o.weight", "w2.weight")) else 1))
+              def forward(s, x):
+                  T = x.shape[1]; h = s.emb(x)
+                  for b in s.blocks: h = b(h, s.cos[:T], s.sin[:T])
+                  return s.nf(h) @ s.emb.weight.T                           # Ausgabe teilt sich die Gewichte mit der Eingabe
+
+          model = GPT(SIZE)
+          NPARAM = sum(p.numel() for p in model.parameters())
+          decay = [p for p in model.parameters() if p.dim() == 2]; nodecay = [p for p in model.parameters() if p.dim() < 2]
+          LR = {"100M": 6e-4, "50M": 8e-4, "25M": 1e-3, "tiny": 3e-3}[SIZE]
+          opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": nodecay, "weight_decay": 0.0}], lr=LR, betas=(0.9, 0.95))
+          state = {"step": 0, "tokens": 0, "hours": 0.0, "etappen": 0, "loss": None}
+          if os.path.exists(CKPT_IN):
+              ck = torch.load(CKPT_IN, map_location="cpu", weights_only=False)
+              if ck.get("size") == SIZE and ck.get("vocab") == V:
+                  model.load_state_dict(ck["model"]); state = ck["state"]          # Optimizer startet neu (kleinere Checkpoints)
+                  log(f"Fortsetzung: {state['tokens']:,} Tokens bisher gelernt ({state['hours']:.1f} h)")
+              else:
+                  print("::warning::Checkpoint passt nicht (andere Groesse/Wortschatz) – Neustart bei 0", flush=True)
+          else:
+              log("Kein Checkpoint – Start bei 0 mit zufaelligen Gewichten")
+          log(f"Modell {SIZE}: {NPARAM:,} Parameter, Kontext {CTX} Tokens")
+
+          # ---------------------------------------------------------------- Textprobe (zeigt den Lernfortschritt im Log)
+          def tok_id(s): return SPECIAL[s]
+          from tokenizers import Tokenizer
+          TOK = Tokenizer.from_file(os.path.join(DATA, "tokenizer.json"))
+
+          @torch.no_grad()
+          def sample(prompt, n=40, temp=0.7):
+              model.eval()
+              ids = TOK.encode(prompt).ids
+              for _ in range(n):
+                  logits = model(torch.tensor([ids[-CTX:]]))[0, -1] / temp
+                  nxt = int(torch.multinomial(F.softmax(logits, -1), 1))
+                  if nxt == EOS: break
+                  ids.append(nxt)
+              model.train()
+              return TOK.decode(ids, skip_special_tokens=False)
+
+          PROBES = ["Die Hauptstadt von Deutschland ist", "<|nutzer|>Was ist die Hauptstadt von Frankreich?\n<|assistent|>"]
+
+          # ---------------------------------------------------------------- Training
+          MICRO_B = int(os.environ.get("MICRO_B", "8")); ACCUM = int(os.environ.get("ACCUM", "4"))
+          t_start = time.time(); tok0 = state["tokens"]; step_local = 0; last_save = time.time(); last_probe = time.time() - 1500
+          budget = MINUTES - elapsed() - RESERVE                                     # Reserve fuer Export
+          loss_avg = None
+          while elapsed() < MINUTES - RESERVE:
+              frac = (time.time() - t_start) / 60 / max(budget, 1)
+              warm = min(1.0, (step_local + 1) / 100) if state["step"] > step_local else min(1.0, (state["step"] + 1) / 200)
+              lr = LR * warm * (1.0 if frac < 0.85 else max(0.1, 1 - (frac - 0.85) / 0.15 * 0.9))   # am Etappenende abkuehlen
+              for g in opt.param_groups: g["lr"] = lr
+              opt.zero_grad(set_to_none=True); tot = 0.0
+              for _ in range(ACCUM):
+                  x, y = get_batch(MICRO_B)
+                  loss = F.cross_entropy(model(x).view(-1, V), y.reshape(-1)) / ACCUM
+                  loss.backward(); tot += loss.item()
+              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+              state["step"] += 1; step_local += 1; state["tokens"] += MICRO_B * ACCUM * CTX
+              loss_avg = tot if loss_avg is None else 0.95 * loss_avg + 0.05 * tot
+              if step_local % 10 == 0:
+                  tps = (state["tokens"] - tok0) / (time.time() - t_start)
+                  log(f"Schritt {state['step']:,} | Loss {loss_avg:.3f} | {tps:,.0f} Tokens/s | gesamt {state['tokens'] / 1e6:,.1f} Mio. Tokens | lr {lr:.1e}")
+              if time.time() - last_probe > 1800:
+                  for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+                  last_probe = time.time()
+              if time.time() - last_save > 1800:
+                  state["loss"] = loss_avg
+                  torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+                  last_save = time.time()
+
+          state["hours"] += (time.time() - t_start) / 3600; state["etappen"] += 1; state["loss"] = loss_avg
+          torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+          for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+
+          # ---------------------------------------------------------------- Export fuer die App (8-Bit, je Zeile skaliert)
+          @torch.no_grad()
+          def export():
+              model.eval(); entries, blobs, off = [], [], 0
+              def q8(name, w):                                               # w [rows, cols]
+                  nonlocal off
+                  s = (w.abs().amax(1) / 127).clamp(min=1e-8); q = torch.round(w / s[:, None]).clamp(-127, 127).to(torch.int8)
+                  for suffix, arr in (("q", q.numpy()), ("s", s.float().numpy())):
+                      b = arr.tobytes(); pad = (-len(b)) % 4
+                      entries.append({"name": f"{name}.{suffix}", "dtype": "i8" if suffix == "q" else "f32", "shape": list(arr.shape), "offset": off})
+                      blobs.append(b + b"\0" * pad); off += len(b) + pad
+                  return (q.float() * s[:, None])
+              def f32(name, w):
+                  nonlocal off
+                  b = w.float().numpy().tobytes()
+                  entries.append({"name": name, "dtype": "f32", "shape": list(w.shape), "offset": off}); blobs.append(b); off += len(b)
+                  return w
+              deq = GPT(SIZE); sd = {}
+              sd["emb.weight"] = q8("emb", model.emb.weight)
+              for i, b in enumerate(model.blocks):
+                  sd[f"blocks.{i}.n1.w"] = f32(f"b{i}.n1", b.n1.w); sd[f"blocks.{i}.qkv.weight"] = q8(f"b{i}.qkv", b.qkv.weight)
+                  sd[f"blocks.{i}.o.weight"] = q8(f"b{i}.o", b.o.weight); sd[f"blocks.{i}.n2.w"] = f32(f"b{i}.n2", b.n2.w)
+                  sd[f"blocks.{i}.w13.weight"] = q8(f"b{i}.w13", b.w13.weight); sd[f"blocks.{i}.w2.weight"] = q8(f"b{i}.w2", b.w2.weight)
+              sd["nf.w"] = f32("nf", model.nf.w)
+              with open(os.path.join(OUT, "model.bin"), "wb") as f:
+                  for b in blobs: f.write(b)
+              # Referenz mit den 8-Bit-Gewichten (zum Pruefen der JS-Engine)
+              deq.load_state_dict(sd, strict=False); deq.eval()
+              ids = TOK.encode("<|nutzer|>Wer war Goethe?\n<|assistent|>").ids
+              ref = deq(torch.tensor([ids]))[0]
+              meta = {"name": "GlasWort", "size": SIZE, **model.cfg, "vocab": V, "ctx": CTX, "params": NPARAM, "special": SPECIAL,
+                      "tokens": state["tokens"], "steps": state["step"], "hours": round(state["hours"], 2), "etappen": state["etappen"],
+                      "loss": round(loss_avg or 0, 3), "tensors": entries,
+                      "test": {"ids": ids, "last": ref[-1, :16].tolist(), "first": ref[0, :16].tolist()}}
+              json.dump(meta, open(os.path.join(OUT, "model.json"), "w"), ensure_ascii=False)
+              with open(os.path.join(OUT, "proben.txt"), "w") as f:
+                  for p in PROBES + ["Berlin ist", "<|nutzer|>Wer war Albert Einstein?\n<|assistent|>", "<|nutzer|>Erzähl mir etwas über Hunde.\n<|assistent|>"]:
+                      f.write(sample(p, 60) + "\n\n---\n\n")
+              log(f"Export: {off / 1e6:.0f} MB (8 Bit), {NPARAM:,} Parameter, Loss {loss_avg:.3f}, {state['tokens'] / 1e6:,.1f} Mio. Tokens")
+          export()
+          GLASWORT_EOF
+      - name: "Trainieren (Etappe 3)"
+        run: python train.py
+      - name: Ergebnis zusammenstellen
+        run: cp daten/tokenizer.json out/ && echo "===== Textproben =====" && cat out/proben.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ckpt-3
+          path: out/ckpt.pt
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modell-etappe-3
+          path: |
+            out/model.json
+            out/model.bin
+            out/tokenizer.json
+            out/proben.txt
+          retention-days: 14
+
+  train4:
+    name: "Training Etappe 4"
+    needs: [daten, train3]
+    if: ${{ !cancelled() && needs.daten.result == 'success' && needs.train3.result == 'success' && fromJSON(inputs.etappen || '4') >= 4 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TRAIN_MINUTES: ${{ inputs.minuten || '320' }}
+      SIZE: ${{ inputs.groesse || '100M' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: PyTorch installieren
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install numpy tokenizers
+      - name: Trainingstexte aus dem Cache holen
+        uses: actions/cache/restore@v4
+        with:
+          path: daten
+          key: glaswort-daten-v1
+          fail-on-cache-miss: true
+      - name: Stand aus Etappe 3 holen
+        uses: actions/download-artifact@v4
+        with:
+          name: ckpt-3
+          path: ckpt_in
+      - name: Trainingsskript schreiben
+        run: |
+          cat > train.py <<'GLASWORT_EOF'
+          # GlasWort – eigenes deutsches Sprachmodell, von 0 trainiert (Transformer wie GPT: RoPE, RMSNorm, SwiGLU).
+          # Lernt auf vielen verschiedenen Texten (Wikipedia, Web, Buecher) das naechste Wort vorherzusagen und
+          # nebenbei auf deutschen Gespraechen (Frage -> Antwort), damit es im Chat antwortet statt nur fortzusetzen.
+          # Laeuft in Etappen und setzt automatisch beim letzten Checkpoint fort.
+          import json, math, os, time
+          import numpy as np
+          import torch, torch.nn as nn, torch.nn.functional as F
+
+          T0 = time.time()
+          torch.set_num_threads(os.cpu_count() or 4)
+          torch.manual_seed(int(time.time()))
+          MINUTES = float(os.environ.get("TRAIN_MINUTES", "320"))
+          SIZE    = os.environ.get("SIZE", "100M")
+          DATA    = os.environ.get("DATA", "daten")
+          CKPT_IN = os.environ.get("CKPT_IN", "ckpt_in/ckpt.pt")
+          OUT     = os.environ.get("OUT", "out")
+          CHAT_FRAC = float(os.environ.get("CHAT_FRAC", "0.15"))
+          CTX = int(os.environ.get("CTX", "512"))
+          RESERVE = float(os.environ.get("RESERVE", "6"))
+          CONFIGS = {  # d_model, Schichten, Koepfe, FFN-Breite
+              "100M": (768, 12, 12, 2048), "50M": (512, 10, 8, 1408), "25M": (384, 8, 6, 1024), "tiny": (64, 2, 2, 128),
+          }
+          os.makedirs(OUT, exist_ok=True)
+          elapsed = lambda: (time.time() - T0) / 60
+          log = lambda m: print(f"[{elapsed():6.1f} min] {m}", flush=True)
+
+          # ---------------------------------------------------------------- Daten
+          meta_d = json.load(open(os.path.join(DATA, "meta.json")))
+          SPECIAL = meta_d["special"]; V = meta_d["vocab_size"]; EOS = SPECIAL["<|endoftext|>"]
+          train_tok = np.memmap(os.path.join(DATA, "train.bin"), dtype=np.uint16, mode="r")
+          chat_tok = np.memmap(os.path.join(DATA, "chat.bin"), dtype=np.uint16, mode="r") if os.path.getsize(os.path.join(DATA, "chat.bin")) > 4 * CTX else None
+          chat_starts = np.load(os.path.join(DATA, "chat_starts.npy")) if chat_tok is not None else None
+          if chat_starts is not None: chat_starts = chat_starts[chat_starts < len(chat_tok) - CTX - 1]
+          log(f"Texte: {len(train_tok):,} Tokens | Gespraeche: {0 if chat_tok is None else len(chat_tok):,} Tokens | Wortschatz {V:,}")
+
+          def get_batch(B):
+              xs = []
+              for _ in range(B):
+                  if chat_tok is not None and len(chat_starts) and np.random.rand() < CHAT_FRAC:
+                      s = int(chat_starts[np.random.randint(len(chat_starts))]); src = chat_tok
+                  else:
+                      s = np.random.randint(0, len(train_tok) - CTX - 1); src = train_tok
+                  xs.append(torch.from_numpy(src[s:s + CTX + 1].astype(np.int64)))
+              b = torch.stack(xs)
+              return b[:, :-1], b[:, 1:]
+
+          # ---------------------------------------------------------------- Modell
+          def rope_tables(T, hd, base=10000.0):
+              inv = 1.0 / (base ** (torch.arange(0, hd, 2).float() / hd))
+              ang = torch.outer(torch.arange(T).float(), inv)            # [T, hd/2]
+              return ang.cos(), ang.sin()
+
+          def apply_rope(x, cos, sin):                                   # x [B,H,T,hd]; Paare (2i, 2i+1)
+              x1, x2 = x[..., 0::2], x[..., 1::2]
+              return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
+
+          class RMSNorm(nn.Module):
+              def __init__(s, d): super().__init__(); s.w = nn.Parameter(torch.ones(d))
+              def forward(s, x): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * s.w
+
+          class Block(nn.Module):
+              def __init__(s, d, h, f):
+                  super().__init__(); s.h = h
+                  s.n1 = RMSNorm(d); s.qkv = nn.Linear(d, 3 * d, bias=False); s.o = nn.Linear(d, d, bias=False)
+                  s.n2 = RMSNorm(d); s.w13 = nn.Linear(d, 2 * f, bias=False); s.w2 = nn.Linear(f, d, bias=False)
+              def forward(s, x, cos, sin):
+                  B, T, D = x.shape
+                  q, k, v = s.qkv(s.n1(x)).view(B, T, 3, s.h, D // s.h).permute(2, 0, 3, 1, 4)
+                  q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+                  x = x + s.o(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, D))
+                  a, b = s.w13(s.n2(x)).chunk(2, -1)
+                  return x + s.w2(F.silu(a) * b)
+
+          class GPT(nn.Module):
+              def __init__(s, size):
+                  super().__init__()
+                  d, L, h, f = CONFIGS[size]; s.cfg = dict(d=d, L=L, h=h, f=f)
+                  s.emb = nn.Embedding(V, d); s.blocks = nn.ModuleList([Block(d, h, f) for _ in range(L)]); s.nf = RMSNorm(d)
+                  cos, sin = rope_tables(CTX, d // h); s.register_buffer("cos", cos, False); s.register_buffer("sin", sin, False)
+                  for n, p in s.named_parameters():
+                      if p.dim() == 2: nn.init.normal_(p, 0, 0.02 / (math.sqrt(2 * L) if n.endswith(("o.weight", "w2.weight")) else 1))
+              def forward(s, x):
+                  T = x.shape[1]; h = s.emb(x)
+                  for b in s.blocks: h = b(h, s.cos[:T], s.sin[:T])
+                  return s.nf(h) @ s.emb.weight.T                           # Ausgabe teilt sich die Gewichte mit der Eingabe
+
+          model = GPT(SIZE)
+          NPARAM = sum(p.numel() for p in model.parameters())
+          decay = [p for p in model.parameters() if p.dim() == 2]; nodecay = [p for p in model.parameters() if p.dim() < 2]
+          LR = {"100M": 6e-4, "50M": 8e-4, "25M": 1e-3, "tiny": 3e-3}[SIZE]
+          opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": nodecay, "weight_decay": 0.0}], lr=LR, betas=(0.9, 0.95))
+          state = {"step": 0, "tokens": 0, "hours": 0.0, "etappen": 0, "loss": None}
+          if os.path.exists(CKPT_IN):
+              ck = torch.load(CKPT_IN, map_location="cpu", weights_only=False)
+              if ck.get("size") == SIZE and ck.get("vocab") == V:
+                  model.load_state_dict(ck["model"]); state = ck["state"]          # Optimizer startet neu (kleinere Checkpoints)
+                  log(f"Fortsetzung: {state['tokens']:,} Tokens bisher gelernt ({state['hours']:.1f} h)")
+              else:
+                  print("::warning::Checkpoint passt nicht (andere Groesse/Wortschatz) – Neustart bei 0", flush=True)
+          else:
+              log("Kein Checkpoint – Start bei 0 mit zufaelligen Gewichten")
+          log(f"Modell {SIZE}: {NPARAM:,} Parameter, Kontext {CTX} Tokens")
+
+          # ---------------------------------------------------------------- Textprobe (zeigt den Lernfortschritt im Log)
+          def tok_id(s): return SPECIAL[s]
+          from tokenizers import Tokenizer
+          TOK = Tokenizer.from_file(os.path.join(DATA, "tokenizer.json"))
+
+          @torch.no_grad()
+          def sample(prompt, n=40, temp=0.7):
+              model.eval()
+              ids = TOK.encode(prompt).ids
+              for _ in range(n):
+                  logits = model(torch.tensor([ids[-CTX:]]))[0, -1] / temp
+                  nxt = int(torch.multinomial(F.softmax(logits, -1), 1))
+                  if nxt == EOS: break
+                  ids.append(nxt)
+              model.train()
+              return TOK.decode(ids, skip_special_tokens=False)
+
+          PROBES = ["Die Hauptstadt von Deutschland ist", "<|nutzer|>Was ist die Hauptstadt von Frankreich?\n<|assistent|>"]
+
+          # ---------------------------------------------------------------- Training
+          MICRO_B = int(os.environ.get("MICRO_B", "8")); ACCUM = int(os.environ.get("ACCUM", "4"))
+          t_start = time.time(); tok0 = state["tokens"]; step_local = 0; last_save = time.time(); last_probe = time.time() - 1500
+          budget = MINUTES - elapsed() - RESERVE                                     # Reserve fuer Export
+          loss_avg = None
+          while elapsed() < MINUTES - RESERVE:
+              frac = (time.time() - t_start) / 60 / max(budget, 1)
+              warm = min(1.0, (step_local + 1) / 100) if state["step"] > step_local else min(1.0, (state["step"] + 1) / 200)
+              lr = LR * warm * (1.0 if frac < 0.85 else max(0.1, 1 - (frac - 0.85) / 0.15 * 0.9))   # am Etappenende abkuehlen
+              for g in opt.param_groups: g["lr"] = lr
+              opt.zero_grad(set_to_none=True); tot = 0.0
+              for _ in range(ACCUM):
+                  x, y = get_batch(MICRO_B)
+                  loss = F.cross_entropy(model(x).view(-1, V), y.reshape(-1)) / ACCUM
+                  loss.backward(); tot += loss.item()
+              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+              state["step"] += 1; step_local += 1; state["tokens"] += MICRO_B * ACCUM * CTX
+              loss_avg = tot if loss_avg is None else 0.95 * loss_avg + 0.05 * tot
+              if step_local % 10 == 0:
+                  tps = (state["tokens"] - tok0) / (time.time() - t_start)
+                  log(f"Schritt {state['step']:,} | Loss {loss_avg:.3f} | {tps:,.0f} Tokens/s | gesamt {state['tokens'] / 1e6:,.1f} Mio. Tokens | lr {lr:.1e}")
+              if time.time() - last_probe > 1800:
+                  for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+                  last_probe = time.time()
+              if time.time() - last_save > 1800:
+                  state["loss"] = loss_avg
+                  torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+                  last_save = time.time()
+
+          state["hours"] += (time.time() - t_start) / 3600; state["etappen"] += 1; state["loss"] = loss_avg
+          torch.save({"model": model.state_dict(), "state": state, "size": SIZE, "vocab": V}, os.path.join(OUT, "ckpt.pt"))
+          for p in PROBES: log("Probe: " + sample(p).replace("\n", " ⏎ "))
+
+          # ---------------------------------------------------------------- Export fuer die App (8-Bit, je Zeile skaliert)
+          @torch.no_grad()
+          def export():
+              model.eval(); entries, blobs, off = [], [], 0
+              def q8(name, w):                                               # w [rows, cols]
+                  nonlocal off
+                  s = (w.abs().amax(1) / 127).clamp(min=1e-8); q = torch.round(w / s[:, None]).clamp(-127, 127).to(torch.int8)
+                  for suffix, arr in (("q", q.numpy()), ("s", s.float().numpy())):
+                      b = arr.tobytes(); pad = (-len(b)) % 4
+                      entries.append({"name": f"{name}.{suffix}", "dtype": "i8" if suffix == "q" else "f32", "shape": list(arr.shape), "offset": off})
+                      blobs.append(b + b"\0" * pad); off += len(b) + pad
+                  return (q.float() * s[:, None])
+              def f32(name, w):
+                  nonlocal off
+                  b = w.float().numpy().tobytes()
+                  entries.append({"name": name, "dtype": "f32", "shape": list(w.shape), "offset": off}); blobs.append(b); off += len(b)
+                  return w
+              deq = GPT(SIZE); sd = {}
+              sd["emb.weight"] = q8("emb", model.emb.weight)
+              for i, b in enumerate(model.blocks):
+                  sd[f"blocks.{i}.n1.w"] = f32(f"b{i}.n1", b.n1.w); sd[f"blocks.{i}.qkv.weight"] = q8(f"b{i}.qkv", b.qkv.weight)
+                  sd[f"blocks.{i}.o.weight"] = q8(f"b{i}.o", b.o.weight); sd[f"blocks.{i}.n2.w"] = f32(f"b{i}.n2", b.n2.w)
+                  sd[f"blocks.{i}.w13.weight"] = q8(f"b{i}.w13", b.w13.weight); sd[f"blocks.{i}.w2.weight"] = q8(f"b{i}.w2", b.w2.weight)
+              sd["nf.w"] = f32("nf", model.nf.w)
+              with open(os.path.join(OUT, "model.bin"), "wb") as f:
+                  for b in blobs: f.write(b)
+              # Referenz mit den 8-Bit-Gewichten (zum Pruefen der JS-Engine)
+              deq.load_state_dict(sd, strict=False); deq.eval()
+              ids = TOK.encode("<|nutzer|>Wer war Goethe?\n<|assistent|>").ids
+              ref = deq(torch.tensor([ids]))[0]
+              meta = {"name": "GlasWort", "size": SIZE, **model.cfg, "vocab": V, "ctx": CTX, "params": NPARAM, "special": SPECIAL,
+                      "tokens": state["tokens"], "steps": state["step"], "hours": round(state["hours"], 2), "etappen": state["etappen"],
+                      "loss": round(loss_avg or 0, 3), "tensors": entries,
+                      "test": {"ids": ids, "last": ref[-1, :16].tolist(), "first": ref[0, :16].tolist()}}
+              json.dump(meta, open(os.path.join(OUT, "model.json"), "w"), ensure_ascii=False)
+              with open(os.path.join(OUT, "proben.txt"), "w") as f:
+                  for p in PROBES + ["Berlin ist", "<|nutzer|>Wer war Albert Einstein?\n<|assistent|>", "<|nutzer|>Erzähl mir etwas über Hunde.\n<|assistent|>"]:
+                      f.write(sample(p, 60) + "\n\n---\n\n")
+              log(f"Export: {off / 1e6:.0f} MB (8 Bit), {NPARAM:,} Parameter, Loss {loss_avg:.3f}, {state['tokens'] / 1e6:,.1f} Mio. Tokens")
+          export()
+          GLASWORT_EOF
+      - name: "Trainieren (Etappe 4)"
+        run: python train.py
+      - name: Ergebnis zusammenstellen
+        run: cp daten/tokenizer.json out/ && echo "===== Textproben =====" && cat out/proben.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ckpt-4
+          path: out/ckpt.pt
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modell-etappe-4
+          path: |
+            out/model.json
+            out/model.bin
+            out/tokenizer.json
+            out/proben.txt
+          retention-days: 14
+
+  app:
+    name: GlasWort-App bauen
+    needs: [train1, train2, train3, train4]
+    if: ${{ !cancelled() && needs.train1.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: modell-etappe-*
+          path: modelle
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ckpt-*
+          path: ckpts
+      - name: Neueste Etappe auswählen
+        run: |
+          LAST=$(ls modelle | sed 's/modell-etappe-//' | sort -n | tail -1)
+          echo "Neueste Etappe: $LAST"
+          mkdir -p www/model final
+          cp modelle/modell-etappe-$LAST/* www/model/
+          cp www/model/proben.txt final/
+          cp ckpts/ckpt-$LAST/ckpt.pt final/ckpt.pt
+      - name: App-Dateien schreiben
+        run: |
+          cat > www/index.html <<'GLASWORT_EOF'
+          <!doctype html>
+          <html lang="de">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+          <meta name="theme-color" content="#0b0f1e">
+          <title>GlasWort</title>
+          <link rel="stylesheet" href="style.css">
+          </head>
+          <body>
+          <div class="bg" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i><i class="b4"></i></div>
+
+          <header class="glass top">
+            <div class="logo"><span class="dot"></span><b>GlasWort</b></div>
+            <button class="pill" id="infoBtn" type="button"><span class="tdot"></span><span id="status">Lädt …</span></button>
+          </header>
+
+          <main id="chat">
+            <div class="msg ai">
+              <div class="glass bubble">
+                Hallo! Ich bin <b>GlasWort</b>, ein eigenes kleines Sprachmodell, von 0 auf deutschen Texten trainiert. Ich laufe komplett auf deinem Handy – ohne Server, ohne API-Key, ohne Internet.
+                Ich merke mir den Verlauf unseres Gesprächs. Aber Vorsicht: Ich bin klein und erfinde oft Dinge.
+                <div class="chips" id="chips"></div>
+              </div>
+            </div>
+          </main>
+
+          <footer class="composer-wrap">
+            <form class="glass composer" id="form" autocomplete="off">
+              <button type="button" class="icon" id="optBtn" title="Einstellungen" aria-label="Einstellungen">
+                <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+              </button>
+              <textarea id="prompt" rows="1" placeholder="Schreib eine Nachricht …"></textarea>
+              <button type="submit" class="icon send" id="send" aria-label="Senden">
+                <svg viewBox="0 0 24 24" class="i-send"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                <svg viewBox="0 0 24 24" class="i-stop"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+              </button>
+            </form>
+          </footer>
+
+          <div class="sheet-bg" id="sheetBg"></div>
+          <section class="glass sheet" id="sheet" aria-label="Einstellungen">
+            <div class="grab"></div>
+            <h2>Einstellungen<button class="x" type="button" aria-label="Schließen">✕</button></h2>
+            <div class="grid">
+              <label>Kreativität (Temperatur)<input type="range" id="temperature" min="0" max="1.5" step="0.05" value="0.7"><output></output></label>
+              <label>Top-p<input type="range" id="topP" min="0.1" max="1" step="0.05" value="0.9"><output></output></label>
+              <label>Max. Antwortlänge (Tokens)<input type="range" id="maxNew" min="16" max="300" step="4" value="160"><output></output></label>
+              <label>Wiederholungen vermeiden<input type="range" id="repPenalty" min="1" max="1.6" step="0.05" value="1.2"><output></output></label>
+              <label class="switch"><input type="checkbox" id="memory" checked><span></span>Gesprächsverlauf merken</label>
+            </div>
+            <div class="row" style="margin-top:14px"><button class="btn" id="newChat" type="button">Neues Gespräch</button></div>
+            <p class="note" id="modelInfo"></p>
+          </section>
+
+          <script src="tokenizer.js"></script>
+          <script src="lm.js"></script>
+          <script src="app.js"></script>
+          </body>
+          </html>
+          GLASWORT_EOF
+          cat > www/style.css <<'GLASWORT_EOF'
+          :root {
+            --bg: #0b0f1e; --text: #f4f6ff; --muted: rgba(244,246,255,.62);
+            --glass: rgba(255,255,255,.10); --glass-strong: rgba(255,255,255,.16);
+            --edge: rgba(255,255,255,.28); --edge-low: rgba(255,255,255,.06);
+            --accent: #8ab4ff; --accent2: #c79bff;
+            --blur: saturate(180%) blur(22px);
+            --r: 26px;
+          }
+          @media (prefers-color-scheme: light) {
+            :root { --bg: #e9eefb; --text: #0e1330; --muted: rgba(14,19,48,.6);
+              --glass: rgba(255,255,255,.45); --glass-strong: rgba(255,255,255,.62);
+              --edge: rgba(255,255,255,.9); --edge-low: rgba(14,19,48,.06); }
+          }
+          * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+          html, body { height: 100%; margin: 0; }
+          body { background: var(--bg); color: var(--text); font: 16px/1.45 -apple-system, "SF Pro Text", system-ui, "Segoe UI", Roboto, sans-serif;
+            display: flex; flex-direction: column; overflow: hidden; }
+
+          /* Lebendiger Hintergrund – damit das Glas etwas zum Brechen hat */
+          .bg { position: fixed; inset: 0; z-index: -1; overflow: hidden; }
+          .bg i { position: absolute; width: 60vmax; height: 60vmax; border-radius: 50%; filter: blur(60px); opacity: .55; animation: float 22s ease-in-out infinite alternate; }
+          .b1 { background: radial-gradient(circle, #5b7cff, transparent 65%); top: -20vmax; left: -15vmax; }
+          .b2 { background: radial-gradient(circle, #ff6fb1, transparent 65%); bottom: -25vmax; right: -20vmax; animation-delay: -6s !important; }
+          .b3 { background: radial-gradient(circle, #31e0c2, transparent 65%); top: 30%; left: 40%; width: 40vmax !important; height: 40vmax !important; animation-delay: -12s !important; }
+          .b4 { background: radial-gradient(circle, #ffb35c, transparent 65%); top: 55%; left: -10vmax; width: 35vmax !important; height: 35vmax !important; animation-delay: -3s !important; }
+          @keyframes float { to { transform: translate(8vmax, -6vmax) scale(1.15) rotate(20deg); } }
+
+          /* Liquid Glass */
+          .glass { position: relative; background: linear-gradient(135deg, var(--glass-strong), var(--glass));
+            -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+            border: 1px solid var(--edge-low); border-radius: var(--r);
+            box-shadow: inset 0 1px 0 var(--edge), inset 0 -1px 0 rgba(255,255,255,.05), inset 0 0 22px rgba(255,255,255,.06), 0 10px 40px rgba(0,0,0,.25); }
+          .glass::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+            background: radial-gradient(120% 60% at 10% 0%, rgba(255,255,255,.35), transparent 40%), radial-gradient(80% 50% at 100% 100%, rgba(255,255,255,.12), transparent 50%);
+            mix-blend-mode: overlay; }
+
+          .top { margin: max(12px, env(safe-area-inset-top)) 16px 0; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-radius: 999px; }
+          .logo { display: flex; align-items: center; gap: 10px; font-size: 17px; letter-spacing: .2px; }
+          .dot { width: 14px; height: 14px; border-radius: 50%; background: conic-gradient(from 0deg, var(--accent), var(--accent2), #31e0c2, var(--accent)); box-shadow: 0 0 14px var(--accent); }
+          .pill { font: inherit; font-size: 12.5px; color: var(--text); display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 999px; border: 0; cursor: pointer;
+            background: var(--glass); box-shadow: inset 0 1px 0 var(--edge); max-width: 62%; text-align: left; }
+          .tdot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+          .training .tdot { background: #31e0c2; box-shadow: 0 0 8px #31e0c2; animation: blink 1s infinite; }
+          .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+          .stats div { background: var(--glass); border-radius: 16px; padding: 8px 10px; box-shadow: inset 0 1px 0 var(--edge); display: flex; flex-direction: column; }
+          .stats b { font-size: 17px; font-variant-numeric: tabular-nums; } .stats span { font-size: 11.5px; color: var(--muted); }
+          #preview { width: 100%; image-rendering: pixelated; border-radius: 16px; background: rgba(0,0,0,.25); display: block; }
+          .cls { font-size: 10.5px; color: var(--muted); text-align: center; margin: 4px 0 12px; }
+          .row { display: flex; gap: 10px; margin-bottom: 14px; }
+          .btn { flex: 1; font: inherit; font-weight: 600; font-size: 15px; padding: 12px; border-radius: 999px; border: 0; cursor: pointer; color: var(--text);
+            background: var(--glass); box-shadow: inset 0 1px 0 var(--edge); }
+          .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #0b0f1e; }
+          .btn:active { transform: scale(.97); }
+
+          #chat { flex: 1; overflow-y: auto; padding: 16px 16px 8px; display: flex; flex-direction: column; gap: 14px; scroll-behavior: smooth; }
+          .msg { display: flex; max-width: 100%; animation: pop .35s cubic-bezier(.2,.9,.3,1.3); }
+          .msg.user { justify-content: flex-end; }
+          .bubble { padding: 12px 16px; max-width: min(640px, 92%); }
+          .msg.user .bubble { background: linear-gradient(135deg, rgba(138,180,255,.55), rgba(199,155,255,.45)); border-bottom-right-radius: 8px; }
+          .msg.ai .bubble { border-bottom-left-radius: 8px; width: min(640px, 92%); }
+          @keyframes pop { from { opacity: 0; transform: translateY(10px) scale(.97); } }
+
+          .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+          .chip { font: inherit; font-size: 13.5px; color: var(--text); padding: 6px 12px; border-radius: 999px; cursor: pointer;
+            background: var(--glass); border: 1px solid var(--edge-low); box-shadow: inset 0 1px 0 var(--edge); }
+          .chip:active { transform: scale(.96); }
+
+          .meta { font-size: 12.5px; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+          .live { display: inline-flex; align-items: center; gap: 6px; }
+          .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #ff5c7a; box-shadow: 0 0 8px #ff5c7a; animation: blink 1s infinite; }
+          .done .live::before { background: #31e0c2; box-shadow: none; animation: none; }
+          @keyframes blink { 50% { opacity: .3; } }
+          .imgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; }
+          .imgs img { width: 100%; aspect-ratio: var(--ar, 1); object-fit: cover; border-radius: 14px; display: block; cursor: zoom-in;
+            background: repeating-conic-gradient(rgba(255,255,255,.08) 0 25%, transparent 0 50%) 0 0/16px 16px;
+            box-shadow: inset 0 0 0 1px var(--edge-low); animation: pop .3s ease-out; }
+
+          .composer-wrap { padding: 8px 16px max(14px, env(safe-area-inset-bottom)); }
+          .composer { display: flex; align-items: flex-end; gap: 8px; padding: 8px; border-radius: 30px; max-width: 760px; margin: 0 auto; }
+          .composer textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; padding: 10px 4px; max-height: 140px; }
+          .composer textarea::placeholder { color: var(--muted); }
+          .icon { flex: none; width: 42px; height: 42px; border-radius: 50%; border: 0; display: grid; place-items: center; cursor: pointer; color: var(--text);
+            background: var(--glass); box-shadow: inset 0 1px 0 var(--edge); transition: transform .15s; }
+          .icon:active { transform: scale(.92); }
+          .icon svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+          .send { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #0b0f1e; }
+          .send .i-stop { display: none; fill: currentColor; stroke: none; }
+          .running .send .i-send { display: none; } .running .send .i-stop { display: block; }
+
+          .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.25); opacity: 0; pointer-events: none; transition: opacity .3s; }
+          .sheet { position: fixed; left: 50%; bottom: 0; width: min(560px, 100%); max-height: 82vh; overflow-y: auto; transform: translate(-50%, 105%);
+            transition: transform .45s cubic-bezier(.2,.9,.3,1.05); border-radius: 30px 30px 0 0; padding: 10px 20px max(20px, env(safe-area-inset-bottom)); z-index: 5; }
+          .sheet.show { transform: translate(-50%, 0); } .open .sheet-bg { opacity: 1; pointer-events: auto; }
+          .grab { width: 40px; height: 5px; border-radius: 3px; background: var(--muted); margin: 0 auto 8px; opacity: .6; }
+          .sheet h2 { margin: 4px 0 14px; font-size: 18px; display: flex; justify-content: space-between; align-items: center; }
+          .x { font: inherit; font-size: 15px; width: 34px; height: 34px; border-radius: 50%; border: 0; cursor: pointer; color: var(--text); background: var(--glass); box-shadow: inset 0 1px 0 var(--edge); }
+          .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
+          .grid label { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--muted); position: relative; }
+          .grid output { position: absolute; right: 0; top: 0; color: var(--text); }
+          .grid select, .grid input[type=number] { font: inherit; font-size: 14px; color: var(--text); background: var(--glass); border: 1px solid var(--edge-low);
+            border-radius: 14px; padding: 9px 10px; outline: 0; box-shadow: inset 0 1px 0 var(--edge); width: 100%; }
+          .grid select option { color: #111; }
+          input[type=range] { width: 100%; accent-color: var(--accent); }
+          .switch { grid-column: 1 / -1; flex-direction: row !important; align-items: center; gap: 10px !important; color: var(--text) !important; font-size: 14px !important; }
+          .switch input { display: none; }
+          .switch span { width: 46px; height: 28px; border-radius: 999px; background: var(--glass-strong); position: relative; box-shadow: inset 0 1px 0 var(--edge); transition: background .2s; flex: none; }
+          .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; transition: transform .25s; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
+          .switch input:checked + span { background: linear-gradient(135deg, var(--accent), var(--accent2)); }
+          .switch input:checked + span::after { transform: translateX(18px); }
+          .note { font-size: 12px; color: var(--muted); margin: 14px 0 0; }
+
+          .lightbox { position: fixed; inset: 0; z-index: 9; display: none; place-items: center; background: rgba(5,8,20,.6); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); padding: 16px; }
+          .lightbox.show { display: grid; }
+          .lightbox img { max-width: 100%; max-height: 78vh; border-radius: 22px; image-rendering: auto; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
+          .lb-bar { position: absolute; bottom: max(20px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; gap: 14px; align-items: center; padding: 8px 8px 8px 16px; border-radius: 999px; font-size: 13px; white-space: nowrap; }
+          .lb-bar button { font: inherit; border: 0; cursor: pointer; color: #0b0f1e; background: linear-gradient(135deg, var(--accent), var(--accent2)); padding: 8px 14px; border-radius: 999px; font-weight: 600; }
+
+          @media (max-width: 420px) { .grid { grid-template-columns: 1fr; } }
+          @media (prefers-reduced-motion: reduce) { .bg i, .msg, .imgs img { animation: none; } }
+          .btn.danger { color: #ff8fa3; }
+          .label { font-size: 11.5px; color: var(--muted); margin: 4px 0 6px; }
+          #incoming { width: 100%; image-rendering: pixelated; border-radius: 10px; background: rgba(0,0,0,.25); display: block; margin-bottom: 6px; }
+          .note.err { color: #ff8fa3; min-height: 0; margin: 0 0 10px; }
+          .note.err:empty { display: none; }
+          .toast { position: fixed; left: 50%; top: max(80px, calc(env(safe-area-inset-top) + 70px)); transform: translateX(-50%); z-index: 20; padding: 10px 16px; border-radius: 999px; font-size: 14px; animation: pop .3s; }
+          .bubble .txt { white-space: pre-wrap; word-wrap: break-word; }
+          .typing::after { content: "▍"; animation: blink 1s infinite; margin-left: 1px; }
+          .msg.ai .bubble .meta { margin: 8px 0 0; }
+          .newchat { font: inherit; font-size: 13px; color: var(--text); background: var(--glass); border: 0; border-radius: 999px; padding: 6px 12px; box-shadow: inset 0 1px 0 var(--edge); cursor: pointer; }
+          GLASWORT_EOF
+          cat > www/tokenizer.js <<'GLASWORT_EOF'
+          // Byte-BPE-Tokenizer (kompatibel zu Hugging Face "tokenizers", ByteLevel) – zerlegt Text in Wort-Stuecke (Tokens).
+          (function (root) {
+            function bytesToUnicode() {
+              const bs = [];
+              for (let i = 33; i <= 126; i++) bs.push(i);
+              for (let i = 161; i <= 172; i++) bs.push(i);
+              for (let i = 174; i <= 255; i++) bs.push(i);
+              const cs = bs.slice(); let n = 0;
+              for (let b = 0; b < 256; b++) if (!bs.includes(b)) { bs.push(b); cs.push(256 + n); n++; }
+              const enc = new Array(256), dec = {};
+              bs.forEach((b, i) => { enc[b] = String.fromCharCode(cs[i]); dec[String.fromCharCode(cs[i])] = b; });
+              return { enc, dec };
+            }
+            const PAT = /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+
+            function Tokenizer(json) {
+              const m = json.model;
+              this.vocab = m.vocab; this.inv = [];
+              for (const k in m.vocab) this.inv[m.vocab[k]] = k;
+              this.ranks = new Map();
+              m.merges.forEach((mg, i) => { const [a, b] = Array.isArray(mg) ? mg : mg.split(" "); this.ranks.set(a + " " + b, i); });
+              this.special = {};
+              for (const t of json.added_tokens || []) { this.special[t.content] = t.id; this.inv[t.id] = t.content; }
+              const esc = Object.keys(this.special).map(s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+              this.specialRe = esc.length ? new RegExp("(" + esc.join("|") + ")") : null;
+              const bu = bytesToUnicode(); this.benc = bu.enc; this.bdec = bu.dec;
+              this.cache = new Map(); this.te = new TextEncoder(); this.td = new TextDecoder("utf-8", { fatal: false });
+            }
+            Tokenizer.prototype.bpe = function (word) {
+              if (this.cache.has(word)) return this.cache.get(word);
+              let parts = Array.from(word);
+              while (parts.length > 1) {
+                let best = -1, bestRank = Infinity;
+                for (let i = 0; i < parts.length - 1; i++) {
+                  const r = this.ranks.get(parts[i] + " " + parts[i + 1]);
+                  if (r !== undefined && r < bestRank) { bestRank = r; best = i; }
+                }
+                if (best < 0) break;
+                const a = parts[best], b = parts[best + 1], out = [];
+                for (let i = 0; i < parts.length; i++) {
+                  if (i < parts.length - 1 && parts[i] === a && parts[i + 1] === b) { out.push(a + b); i++; } else out.push(parts[i]);
+                }
+                parts = out;
+              }
+              const ids = parts.map(p => this.vocab[p]);
+              if (this.cache.size < 50000) this.cache.set(word, ids);
+              return ids;
+            };
+            Tokenizer.prototype.encode = function (text) {
+              const ids = [];
+              const chunks = this.specialRe ? text.split(this.specialRe) : [text];
+              for (const ch of chunks) {
+                if (!ch) continue;
+                if (this.special[ch] !== undefined) { ids.push(this.special[ch]); continue; }
+                for (const m of ch.matchAll(PAT)) {
+                  let s = ""; for (const b of this.te.encode(m[0])) s += this.benc[b];
+                  ids.push(...this.bpe(s));
+                }
+              }
+              return ids;
+            };
+            Tokenizer.prototype.decode = function (ids, skipSpecial = true) {
+              const bytes = [];
+              for (const id of ids) {
+                const t = this.inv[id]; if (t === undefined) continue;
+                if (this.special[t] !== undefined) { if (!skipSpecial) for (const b of this.te.encode(t)) bytes.push(b); continue; }
+                for (const c of t) { const b = this.bdec[c]; if (b !== undefined) bytes.push(b); }
+              }
+              return this.td.decode(new Uint8Array(bytes));
+            };
+            root.GlasTokenizer = Tokenizer;
+            if (typeof module !== "undefined") module.exports = Tokenizer;
+          })(typeof self !== "undefined" ? self : globalThis);
+          GLASWORT_EOF
+          cat > www/lm.js <<'GLASWORT_EOF'
+          // GlasWort-Engine: fuehrt das eigene Sprachmodell lokal aus (8-Bit-Gewichte, KV-Cache = Gedaechtnis fuer den Chat).
+          // Die grossen Matrix-Rechnungen werden auf mehrere Rechen-Threads verteilt.
+          (function (root) {
+            // 8-Bit-Matrix mal Vektoren: y[t, r] = s[r] * sum_c q[r, c] * x[t, c]
+            function matmulQ8(q, s, rows, cols, x, n, out, outStride, outOff) {
+              for (let r = 0; r < rows; r++) {
+                const o = r * cols, sc = s[r];
+                for (let t = 0; t < n; t++) {
+                  const xo = t * cols; let a = 0, b = 0, c = 0, d = 0, j = 0;
+                  for (; j + 3 < cols; j += 4) { a += q[o + j] * x[xo + j]; b += q[o + j + 1] * x[xo + j + 1]; c += q[o + j + 2] * x[xo + j + 2]; d += q[o + j + 3] * x[xo + j + 3]; }
+                  for (; j < cols; j++) a += q[o + j] * x[xo + j];
+                  out[t * outStride + outOff + r] = (a + b + c + d) * sc;
+                }
+              }
+            }
+
+            // Rechnet im selben Thread (Fallback und fuer Tests)
+            function LocalPool(mats) { this.mats = mats; }
+            LocalPool.prototype.matmul = async function (name, x, n) {
+              const m = this.mats[name], y = new Float32Array(n * m.rows);
+              matmulQ8(m.q, m.s, m.rows, m.cols, x, n, y, m.rows, 0); return y;
+            };
+
+            // Verteilt die Zeilen jeder Matrix auf mehrere Web-Worker
+            function WorkerPool(mats, nw, url) {
+              this.ws = []; this.split = {}; this.pending = new Map(); this.id = 1;
+              const parts = Array.from({ length: nw }, () => ({}));
+              for (const name in mats) {
+                const m = mats[name], per = Math.ceil(m.rows / nw), sp = [];
+                for (let w = 0; w < nw; w++) {
+                  const r0 = Math.min(m.rows, w * per), r1 = Math.min(m.rows, r0 + per);
+                  parts[w][name] = { q: m.q.slice(r0 * m.cols, r1 * m.cols), s: m.s.slice(r0, r1), rows: r1 - r0, cols: m.cols };
+                  sp.push([r0, r1]);
+                }
+                this.split[name] = { rows: m.rows, sp };
+              }
+              for (let w = 0; w < nw; w++) {
+                const wk = new Worker(url);
+                wk.onmessage = (e) => { const p = this.pending.get(e.data.id); if (p) p(e.data.y); };
+                const tr = []; for (const k in parts[w]) tr.push(parts[w][k].q.buffer, parts[w][k].s.buffer);
+                wk.postMessage({ type: "init", mats: parts[w] }, tr);
+                this.ws.push(wk);
+              }
+            }
+            WorkerPool.prototype.matmul = function (name, x, n) {
+              const { rows, sp } = this.split[name], y = new Float32Array(n * rows);
+              return Promise.all(this.ws.map((wk, w) => new Promise(res => {
+                const id = this.id++; this.pending.set(id, (part) => {
+                  this.pending.delete(id);
+                  const [r0, r1] = sp[w], k = r1 - r0;
+                  for (let t = 0; t < n; t++) y.set(part.subarray(t * k, (t + 1) * k), t * rows + r0);
+                  res();
+                });
+                wk.postMessage({ type: "mm", id, name, x, n });
+              }))).then(() => y);
+            };
+
+            function LM(meta, buf) {
+              this.meta = meta; const d = meta.d, L = meta.L, h = meta.h;
+              this.d = d; this.L = L; this.h = h; this.hd = d / h; this.f = meta.f; this.V = meta.vocab; this.ctx = meta.ctx;
+              const T = {};
+              for (const t of meta.tensors) {
+                const n = t.shape.reduce((a, b) => a * b, 1);
+                T[t.name] = t.dtype === "i8" ? new Int8Array(buf, t.offset, n) : new Float32Array(buf, t.offset, n);
+              }
+              this.T = T;
+              this.mats = {};
+              const mat = (name, rows, cols) => { this.mats[name] = { q: T[name + ".q"], s: T[name + ".s"], rows, cols }; };
+              mat("emb", this.V, d);
+              for (let i = 0; i < L; i++) { mat(`b${i}.qkv`, 3 * d, d); mat(`b${i}.o`, d, d); mat(`b${i}.w13`, 2 * this.f, d); mat(`b${i}.w2`, d, this.f); }
+              // RoPE-Tabellen
+              const half = this.hd / 2; this.cos = new Float32Array(this.ctx * half); this.sin = new Float32Array(this.ctx * half);
+              for (let p = 0; p < this.ctx; p++) for (let i = 0; i < half; i++) {
+                const inv = 1 / Math.pow(10000, (2 * i) / this.hd), a = p * inv;
+                this.cos[p * half + i] = Math.cos(a); this.sin[p * half + i] = Math.sin(a);
+              }
+              this.K = Array.from({ length: L }, () => new Float32Array(this.ctx * d));
+              this.Vc = Array.from({ length: L }, () => new Float32Array(this.ctx * d));
+              this.tokens = [];          // Tokens, die schon im Gedaechtnis (KV-Cache) stehen
+              this.pool = new LocalPool(this.mats);
+            }
+            LM.prototype.useWorkers = function (nw, url) { if (nw > 1) this.pool = new WorkerPool(this.mats, nw, url); };
+
+            function rmsnorm(x, n, d, w) {
+              const y = new Float32Array(n * d);
+              for (let t = 0; t < n; t++) {
+                let ss = 0; for (let j = 0; j < d; j++) ss += x[t * d + j] * x[t * d + j];
+                const r = 1 / Math.sqrt(ss / d + 1e-5);
+                for (let j = 0; j < d; j++) y[t * d + j] = x[t * d + j] * r * w[j];
+              }
+              return y;
+            }
+
+            // Verarbeitet neue Tokens ab Position pos0; gibt die Logits des letzten Tokens zurueck
+            LM.prototype.forward = async function (ids, pos0) {
+              const n = ids.length, d = this.d, hd = this.hd, H = this.h, half = hd / 2, f = this.f;
+              const E = this.mats.emb, x = new Float32Array(n * d);
+              for (let t = 0; t < n; t++) { const o = ids[t] * d, s = E.s[ids[t]]; for (let j = 0; j < d; j++) x[t * d + j] = E.q[o + j] * s; }
+              for (let l = 0; l < this.L; l++) {
+                const qkv = await this.pool.matmul(`b${l}.qkv`, rmsnorm(x, n, d, this.T[`b${l}.n1`]), n);
+                const K = this.K[l], Vc = this.Vc[l], att = new Float32Array(n * d), q = new Float32Array(d);
+                for (let t = 0; t < n; t++) {
+                  const p = pos0 + t, base = t * 3 * d;
+                  for (let hh = 0; hh < H; hh++) for (let i = 0; i < half; i++) {     // RoPE auf q und k
+                    const c = this.cos[p * half + i], s = this.sin[p * half + i], o = hh * hd + 2 * i;
+                    const q1 = qkv[base + o], q2 = qkv[base + o + 1], k1 = qkv[base + d + o], k2 = qkv[base + d + o + 1];
+                    q[o] = q1 * c - q2 * s; q[o + 1] = q1 * s + q2 * c;
+                    K[p * d + o] = k1 * c - k2 * s; K[p * d + o + 1] = k1 * s + k2 * c;
+                  }
+                  for (let j = 0; j < d; j++) Vc[p * d + j] = qkv[base + 2 * d + j];
+                  const sc = new Float32Array(p + 1), scale = 1 / Math.sqrt(hd);
+                  for (let hh = 0; hh < H; hh++) {
+                    const ho = hh * hd; let mx = -Infinity;
+                    for (let u = 0; u <= p; u++) { let a = 0; const ko = u * d + ho; for (let j = 0; j < hd; j++) a += q[ho + j] * K[ko + j]; a *= scale; sc[u] = a; if (a > mx) mx = a; }
+                    let sum = 0; for (let u = 0; u <= p; u++) { sc[u] = Math.exp(sc[u] - mx); sum += sc[u]; }
+                    const ao = t * d + ho;
+                    for (let u = 0; u <= p; u++) { const wgt = sc[u] / sum, vo = u * d + ho; for (let j = 0; j < hd; j++) att[ao + j] += wgt * Vc[vo + j]; }
+                  }
+                }
+                const o = await this.pool.matmul(`b${l}.o`, att, n);
+                for (let i = 0; i < x.length; i++) x[i] += o[i];
+                const u = await this.pool.matmul(`b${l}.w13`, rmsnorm(x, n, d, this.T[`b${l}.n2`]), n), g = new Float32Array(n * f);
+                for (let t = 0; t < n; t++) for (let j = 0; j < f; j++) {
+                  const a = u[t * 2 * f + j], b = u[t * 2 * f + f + j]; g[t * f + j] = a / (1 + Math.exp(-a)) * b;
+                }
+                const y = await this.pool.matmul(`b${l}.w2`, g, n);
+                for (let i = 0; i < x.length; i++) x[i] += y[i];
+              }
+              const last = rmsnorm(x.subarray((n - 1) * d), 1, d, this.T.nf);
+              return this.pool.matmul("emb", last, 1);
+            };
+
+            // Gedaechtnis wiederverwenden: nur Tokens rechnen, die neu dazugekommen sind
+            LM.prototype.prefill = async function (ids, onProgress) {
+              let k = 0; while (k < ids.length && k < this.tokens.length && ids[k] === this.tokens[k]) k++;
+              if (k === ids.length) k--;                       // mindestens ein Token neu rechnen (fuer die Logits)
+              this.tokens = ids.slice(0, k);
+              let logits = null;
+              for (let i = k; i < ids.length; i += 32) {        // in Paketen, damit die Oberflaeche fluessig bleibt
+                const chunk = ids.slice(i, Math.min(ids.length, i + 32));
+                logits = await this.forward(chunk, i); this.tokens.push(...chunk);
+                if (onProgress) onProgress(this.tokens.length / ids.length);
+              }
+              return logits;
+            };
+            LM.prototype.step = async function (id) {
+              const logits = await this.forward([id], this.tokens.length); this.tokens.push(id); return logits;
+            };
+
+            function sample(logits, opt, recent) {
+              const V = logits.length, l = Float32Array.from(logits);
+              if (opt.repPenalty > 1) for (const id of recent) l[id] = l[id] > 0 ? l[id] / opt.repPenalty : l[id] * opt.repPenalty;
+              for (const id of opt.banned || []) l[id] = -Infinity;
+              if (opt.temperature <= 0.01) { let b = 0; for (let i = 1; i < V; i++) if (l[i] > l[b]) b = i; return b; }
+              const idx = Array.from({ length: V }, (_, i) => i).sort((a, b) => l[b] - l[a]).slice(0, opt.topK || 50);
+              const mx = l[idx[0]]; let ps = idx.map(i => Math.exp((l[i] - mx) / opt.temperature)), sum = ps.reduce((a, b) => a + b, 0);
+              ps = ps.map(p => p / sum);
+              let cum = 0, cut = ps.length; for (let i = 0; i < ps.length; i++) { cum += ps[i]; if (cum >= opt.topP) { cut = i + 1; break; } }
+              const s2 = ps.slice(0, cut).reduce((a, b) => a + b, 0); let r = Math.random() * s2;
+              for (let i = 0; i < cut; i++) { r -= ps[i]; if (r <= 0) return idx[i]; }
+              return idx[0];
+            }
+            LM.sample = sample; LM.matmulQ8 = matmulQ8;
+            root.GlasLM = LM;
+            if (typeof module !== "undefined") module.exports = LM;
+          })(typeof self !== "undefined" ? self : globalThis);
+          GLASWORT_EOF
+          cat > www/mmworker.js <<'GLASWORT_EOF'
+          importScripts("lm.js");
+          let mats = null;
+          self.onmessage = (e) => {
+            const m = e.data;
+            if (m.type === "init") { mats = m.mats; return; }
+            const M = mats[m.name], y = new Float32Array(m.n * M.rows);
+            GlasLM.matmulQ8(M.q, M.s, M.rows, M.cols, m.x, m.n, y, M.rows, 0);
+            self.postMessage({ id: m.id, y }, [y.buffer]);
+          };
+          GLASWORT_EOF
+          cat > www/app.js <<'GLASWORT_EOF'
+          "use strict";
+          const $ = (s) => document.querySelector(s);
+          const chat = $("#chat"), form = $("#form"), promptEl = $("#prompt"), statusEl = $("#status");
+          const fmt = (n, d = 0) => n.toLocaleString("de-DE", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+          // ---------- Einstellungen ----------
+          const P = {};
+          ["temperature", "topP", "maxNew", "repPenalty", "memory"].forEach(id => {
+            const el = $("#" + id);
+            const read = () => {
+              P[id] = el.type === "checkbox" ? el.checked : +el.value;
+              const o = el.parentElement.querySelector("output"); if (o) o.textContent = el.value;
+            };
+            el.addEventListener("input", read); read();
+          });
+          const openSheet = (v) => { $("#sheet").classList.toggle("show", v); document.body.classList.toggle("open", v); };
+          $("#optBtn").onclick = $("#infoBtn").onclick = () => openSheet(true);
+          $("#sheetBg").onclick = () => openSheet(false);
+          document.querySelector(".sheet .x").onclick = () => openSheet(false);
+
+          // ---------- Modell laden ----------
+          let tok = null, lm = null, meta = null, STOP = [];
+          const history = [];                                  // [{role: "nutzer"|"assistent", text}]
+          (async function boot() {
+            try {
+              statusEl.textContent = "Lädt Modell …";
+              const [tj, mj, bin] = await Promise.all([
+                fetch("model/tokenizer.json").then(r => r.json()), fetch("model/model.json").then(r => r.json()),
+                fetch("model/model.bin").then(r => r.arrayBuffer())]);
+              tok = new GlasTokenizer(tj); meta = mj; lm = new GlasLM(meta, bin);
+              const nw = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
+              try { lm.useWorkers(nw, "mmworker.js"); } catch (e) { console.warn("Ohne Worker", e); }
+              STOP = [meta.special["<|endoftext|>"], meta.special["<|nutzer|>"], meta.special["<|assistent|>"]];
+              statusEl.textContent = `Lokal · ${fmt(meta.params / 1e6, 0)} Mio. Param. · ${fmt(meta.tokens / 1e6, 0)} Mio. Tokens gelernt`;
+              $("#modelInfo").textContent = `GlasWort (${meta.size}): ${fmt(meta.params)} Parameter, ${meta.L} Schichten, Kontext ${meta.ctx} Tokens, ` +
+                `Wortschatz ${fmt(meta.vocab)}. Von 0 trainiert auf ${fmt(meta.tokens / 1e6, 1)} Mio. Tokens deutschem Text ` +
+                `(${fmt(meta.hours, 1)} h in ${meta.etappen} Etappe(n), Loss ${fmt(meta.loss, 2)}). Rechnet mit ${nw} Thread(s) auf deinem Handy.`;
+              ["Was ist die Hauptstadt von Deutschland?", "Wer war Albert Einstein?", "Erzähl mir etwas über Hunde.", "Schreib ein kurzes Gedicht über den Herbst."].forEach(t => {
+                const b = document.createElement("button"); b.className = "chip"; b.type = "button"; b.textContent = t;
+                b.onclick = () => { promptEl.value = t; form.requestSubmit(); };
+                $("#chips").appendChild(b);
+              });
+            } catch (e) { statusEl.textContent = "Fehler: " + e.message; }
+          })();
+
+          // ---------- Chat ----------
+          function addMsg(cls, text) {
+            const m = document.createElement("div"); m.className = "msg " + cls;
+            const b = document.createElement("div"); b.className = "glass bubble";
+            const t = document.createElement("div"); t.className = "txt"; t.textContent = text; b.appendChild(t);
+            m.appendChild(b); chat.appendChild(m); chat.scrollTop = chat.scrollHeight; return { m, b, t };
+          }
+
+          // Gespraech im Trainingsformat: <|nutzer|>Frage\n<|assistent|>Antwort\n ...
+          function buildPrompt() {
+            const budget = Math.max(Math.floor(meta.ctx / 2), meta.ctx - P.maxNew - 4);   // Platz fuer die Antwort lassen
+            const turns = P.memory ? history : history.slice(-1);
+            let ids = [], used = 0;
+            for (let i = turns.length - 1; i >= 0; i--) {
+              const part = tok.encode(`<|${turns[i].role}|>${turns[i].text.trim()}\n`);
+              if (used + part.length > budget && ids.length) break;
+              ids = part.concat(ids); used += part.length;
+            }
+            ids = ids.concat(tok.encode("<|assistent|>"));
+            return ids.slice(-budget);
+          }
+
+          let busy = null;
+          async function answer(text) {
+            history.push({ role: "nutzer", text }); addMsg("user", text);
+            const { b, t } = addMsg("ai", ""); t.classList.add("typing");
+            const info = document.createElement("div"); info.className = "meta"; info.textContent = "liest …"; b.appendChild(info);
+            const job = busy = { stop: false }; document.body.classList.add("running");
+            const ids = buildPrompt(), out = [];
+            let logits = await lm.prefill(ids, p => { info.textContent = `liest … ${Math.round(p * 100)} %`; });
+            const t0 = performance.now();
+            for (let i = 0; i < P.maxNew && !job.stop && lm.tokens.length < meta.ctx; i++) {
+              const id = GlasLM.sample(logits, { temperature: P.temperature, topP: P.topP, topK: 50, repPenalty: P.repPenalty }, out.slice(-64));
+              if (STOP.includes(id)) break;
+              out.push(id);
+              t.textContent = tok.decode(out).replace(/^\s+/, "");
+              info.textContent = `${out.length} Tokens · ${fmt(out.length / ((performance.now() - t0) / 1000), 1)} Tokens/s`;
+              if (i < 30 || i % 10 === 0) chat.scrollTop = chat.scrollHeight;
+              logits = await lm.step(id);
+            }
+            const reply = tok.decode(out).trim();
+            t.textContent = reply || "…"; t.classList.remove("typing");
+            history.push({ role: "assistent", text: reply });
+            if (busy === job) { busy = null; document.body.classList.remove("running"); }
+          }
+
+          form.addEventListener("submit", (e) => {
+            e.preventDefault();
+            if (busy) { busy.stop = true; return; }
+            const text = promptEl.value.trim(); if (!text || !lm) return;
+            promptEl.value = ""; promptEl.style.height = "";
+            answer(text).catch(err => { addMsg("ai", "Fehler: " + err.message); busy = null; document.body.classList.remove("running"); });
+          });
+          promptEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
+          promptEl.addEventListener("input", () => { promptEl.style.height = "auto"; promptEl.style.height = Math.min(promptEl.scrollHeight, 140) + "px"; });
+          $("#newChat").onclick = () => {
+            if (busy) return;
+            history.length = 0; lm.tokens = [];
+            [...chat.querySelectorAll(".msg")].slice(1).forEach(m => m.remove()); openSheet(false);
+          };
+          GLASWORT_EOF
+      - name: Engine gegen PyTorch prüfen
+        run: |
+          cat > check.js <<'GLASWORT_EOF'
+          const fs = require("fs"); const T = require("./www/tokenizer.js"); const LM = require("./www/lm.js");
+          (async () => {
+            const meta = JSON.parse(fs.readFileSync("www/model/model.json")); const b = fs.readFileSync("www/model/model.bin");
+            const tok = new T(JSON.parse(fs.readFileSync("www/model/tokenizer.json")));
+            const ids = tok.encode("<|nutzer|>Wer war Goethe?\n<|assistent|>");
+            if (JSON.stringify(ids) !== JSON.stringify(meta.test.ids)) { console.log("Tokenizer weicht ab"); process.exit(1); }
+            const lm = new LM(meta, b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
+            const lg = await lm.prefill(ids); let d = 0;
+            for (let i = 0; i < 16; i++) d = Math.max(d, Math.abs(lg[i] - meta.test.last[i]));
+            console.log("Abweichung JS vs. PyTorch:", d); if (d > 1e-2) process.exit(1);
+          })();
+          GLASWORT_EOF
+          node check.js
+      - name: Android-Projekt erzeugen (Capacitor)
+        run: |
+          cat > package.json <<'GLASWORT_EOF'
+          { "name": "glaswort", "version": "1.0.0", "private": true }
+          GLASWORT_EOF
+          cat > capacitor.config.json <<'GLASWORT_EOF'
+          { "appId": "de.glaswort.app", "appName": "GlasWort", "webDir": "www",
+            "android": { "backgroundColor": "#0b0f1e" } }
+          GLASWORT_EOF
+          npm install @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0
+          npx cap add android
+          npx cap sync android
+      - name: APK bauen
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../GlasWort.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlasWort-APK
+          path: GlasWort.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: textproben
+          path: final/proben.txt
+      - name: Stand für den nächsten Lauf sichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-final
+          path: final/ckpt.pt
+          retention-days: 90
